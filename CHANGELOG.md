@@ -3,6 +3,12 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## 2.9.3
+
+Build
+- No warning of GCC 14 at -O3 in the SDT code any more (a false
+  `-Wfree-nonheap-object`); the tables are unchanged.
+
 ## 2.9.2
 
 Build
