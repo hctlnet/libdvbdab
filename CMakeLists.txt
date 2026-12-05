@@ -114,9 +114,11 @@ if(NOT DVBDAB_TRANSCODE STREQUAL "OFF")
         target_compile_definitions(dvbdab PRIVATE DVBDAB_WITH_TRANSCODE)
         target_include_directories(dvbdab PRIVATE ${FAAD2_INCLUDE_DIRS} ${LIBAV_INCLUDE_DIRS})
         # the headers of that libavcodec first: another FFmpeg in a default
-        # include directory (/usr/local/include) must not shadow them
+        # include directory (/usr/local/include) must not shadow them. Not
+        # for /usr/include itself (FFmpeg of Alpine): -isystem puts it before
+        # the C++ headers, whose #include_next <stdlib.h> then finds nothing
         pkg_get_variable(DVBDAB_AVCODEC_INCDIR libavcodec includedir)
-        if(DVBDAB_AVCODEC_INCDIR)
+        if(DVBDAB_AVCODEC_INCDIR AND NOT DVBDAB_AVCODEC_INCDIR STREQUAL "/usr/include")
             target_compile_options(dvbdab BEFORE PRIVATE "SHELL:-isystem ${DVBDAB_AVCODEC_INCDIR}")
         endif()
         target_link_libraries(dvbdab ${FAAD2_LINK_LIBRARIES} ${LIBAV_LINK_LIBRARIES})
