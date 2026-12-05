@@ -3,6 +3,14 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## 2.9.2
+
+Build
+- The headers of libavcodec are no longer put first with `-isystem` when
+  they are in `/usr/include` itself (the FFmpeg of Alpine): that moved
+  `/usr/include` before the C++ headers and the build stopped with
+  "stdlib.h: No such file or directory". Elsewhere they still go first.
+
 ## 2.9.1
 
 Input
