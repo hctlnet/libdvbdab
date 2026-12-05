@@ -233,34 +233,25 @@ std::vector<std::vector<uint8_t>> buildSdtSections(uint16_t tsid, uint16_t onid,
 
     std::vector<std::vector<uint8_t>> sections;
     for (size_t n = 0; n < bodies.size(); n++) {
-        std::vector<uint8_t> section;
-        section.reserve(11 + bodies[n].size() + 4);
-
-        // table_id = 0x42 (SDT actual)
-        section.push_back(0x42);
-
         size_t section_length = 8 + bodies[n].size() + 4;
-        section.push_back(0xF0 | ((section_length >> 8) & 0x0F));
-        section.push_back(section_length & 0xFF);
-
-        // transport_stream_id
-        section.push_back((tsid >> 8) & 0xFF);
-        section.push_back(tsid & 0xFF);
-
-        // reserved(2) + version_number(5) + current_next_indicator(1)
-        section.push_back(0xC1 | ((version & 0x1F) << 1));
-
-        // section_number, last_section_number
-        section.push_back(static_cast<uint8_t>(n));
-        section.push_back(static_cast<uint8_t>(bodies.size() - 1));
-
-        // original_network_id
-        section.push_back((onid >> 8) & 0xFF);
-        section.push_back(onid & 0xFF);
-
-        // reserved_future_use
-        section.push_back(0xFF);
-
+        // the 11 bytes before the entries as one list: GCC 14 at -O3 took the
+        // reserve() and push_back() of them for a delete of a pointer into
+        // the buffer (-Wfree-nonheap-object), a false alarm
+        std::vector<uint8_t> section = {
+            0x42,  // table_id (SDT actual)
+            static_cast<uint8_t>(0xF0 | ((section_length >> 8) & 0x0F)),
+            static_cast<uint8_t>(section_length & 0xFF),
+            static_cast<uint8_t>((tsid >> 8) & 0xFF),  // transport_stream_id
+            static_cast<uint8_t>(tsid & 0xFF),
+            // reserved(2) + version_number(5) + current_next_indicator(1)
+            static_cast<uint8_t>(0xC1 | ((version & 0x1F) << 1)),
+            static_cast<uint8_t>(n),                     // section_number
+            static_cast<uint8_t>(bodies.size() - 1),     // last_section_number
+            static_cast<uint8_t>((onid >> 8) & 0xFF),  // original_network_id
+            static_cast<uint8_t>(onid & 0xFF),
+            0xFF,  // reserved_future_use
+        };
+        section.reserve(section.size() + bodies[n].size() + 4);
         section.insert(section.end(), bodies[n].begin(), bodies[n].end());
 
         // CRC32
