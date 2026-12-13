@@ -68,6 +68,12 @@ std::vector<uint8_t> uecpDlPlusFrame(const std::vector<std::array<uint8_t, 3>>& 
 // the service carries traffic announcements (TP), one is on now (TA)
 std::vector<uint8_t> uecpTrafficFrame(bool tp, bool ta);
 
+// A UECP frame with an RDS group 14B (EON: TP and TA of another network,
+// IEC 62106-2 clause 6.2.11) as a free-format group (MEC 0x24, sent once):
+// the station pi_tn tells that the one with pi_on has traffic
+// announcements (tp_on) and that one is on there now (ta_on)
+std::vector<uint8_t> uecpEonTrafficFrame(uint16_t pi_tn, uint16_t pi_on, bool tp_on, bool ta_on);
+
 // A UECP frame with a RadioText message (MEC 0x0A) of rds_text (from
 // rdsRadioText; empty: no text); ab_flag: the A/B flag, changed with the text
 std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool ab_flag);

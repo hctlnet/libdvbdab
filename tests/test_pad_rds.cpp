@@ -343,6 +343,24 @@ int main() {
         mux.tick(90000 + 801 * 2160);
         const Bytes none = {0x00, 0x04, 0x03, 0x00, 0x00, 0x00};
         check(at(none, mark) < ts.size(), "and TP and TA off once it had them");
+
+        // EON: group 14B of another service with an announcement for this one
+        const Bytes eon_on = {0x07, 0x24, 0x1D, 0x18, 0x10, 0x00, 0x20, 0x00},
+                    eon_off = {0x07, 0x24, 0x1D, 0x10, 0x10, 0x00, 0x20, 0x00};
+        mark = ts.size();
+        mux.setOtherTraffic(0x1000, {0x2000});
+        mux.tick(90000 + 802 * 2160);
+        check(at(eon_on, mark) < ts.size(), "EON: group 14B with PI(ON) and TA(ON) at once");
+        mark = ts.size();
+        run(90000 + 1000 * 2160);
+        check(at(eon_on, mark) < ts.size(), "and again with the RadioText while it lasts");
+        mark = ts.size();
+        mux.setOtherTraffic(0x1000, {});
+        mux.tick(90000 + 1001 * 2160);
+        check(at(eon_off, mark) < ts.size(), "TA(ON) off at its end");
+        mark = ts.size();
+        run(90000 + 1200 * 2160);
+        check(at(eon_off, mark) == ts.size() && at(eon_on, mark) == ts.size(), "and then no group 14B any more");
     }
 
     {

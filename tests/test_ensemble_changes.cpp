@@ -657,6 +657,10 @@ int main() {
         };
         check(has(0x1101, 0x02, 0) && has(0x1102, 0x02, 0) && !has(0x1101, 0x03, 0),
               "a streamer: TP in the RDS of the services that support traffic announcements");
+        const Bytes group14b = {0x24, 0x1D};
+        check(std::search(st.out.rds[0x1101].begin(), st.out.rds[0x1101].end(), group14b.begin(), group14b.end()) ==
+                  st.out.rds[0x1101].end(),
+              "no group 14B without an announcement");
         size_t m1 = st.out.rds[0x1101].size(), m2 = st.out.rds[0x1102].size();
         // a traffic announcement for cluster 5 in the audio of 0x1002 (subchannel 2)
         fic.labels.push_back(fig0(19, {0x05, 0x00, 0x02, 0x82}));
@@ -667,6 +671,29 @@ int main() {
         fic.labels.back() = fig0(19, {0x05, 0x00, 0x00, 0x02});
         st.run(fic, {1, 2}, 100);
         check(has(0x1102, 0x02, m2), "and TP alone again at its end");
+
+        // the other service of the cluster: group 14B (EON) with the PI of
+        // the one that carries it and TA(ON) (free-format group, MEC 0x24:
+        // type 14B, TP(ON) and TA(ON), PI of this one, PI(ON))
+        auto eon = [&](uint16_t pid, bool ta_on, size_t from) {
+            const Bytes want = {0x07, 0x24, 0x1D, static_cast<uint8_t>(ta_on ? 0x18 : 0x10), 0x10, 0x01, 0x10, 0x02};
+            const Bytes& r = st.out.rds[pid];
+            return from <= r.size() && std::search(r.begin() + static_cast<std::ptrdiff_t>(from), r.end(), want.begin(),
+                                                   want.end()) != r.end();
+        };
+        m1 = st.out.rds[0x1101].size();
+        m2 = st.out.rds[0x1102].size();
+        fic.labels.back() = fig0(19, {0x05, 0x00, 0x02, 0x82});
+        st.run(fic, {1, 2}, 100);
+        check(eon(0x1101, true, m1) && !eon(0x1102, true, m2) && !has(0x1101, 0x03, m1),
+              "an announcement carried by another service of the cluster: group 14B with its PI and TA(ON), no TA");
+        m1 = st.out.rds[0x1101].size();
+        fic.labels.back() = fig0(19, {0x05, 0x00, 0x00, 0x02});
+        st.run(fic, {1, 2}, 100);
+        size_t m1b = st.out.rds[0x1101].size();
+        check(eon(0x1101, false, m1) && !eon(0x1101, true, m1), "at its end group 14B with TA(ON) off");
+        st.run(fic, {1, 2}, 300);
+        check(!eon(0x1101, false, m1b), "and that only once");
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
