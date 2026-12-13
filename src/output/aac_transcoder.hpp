@@ -13,14 +13,15 @@ namespace dvbdab {
  *
  * DAB+ codes AAC with 960-sample frames; ADTS cannot say so, and decoders
  * take 1024 samples per AU (the audio plays 6.7 % slow and about a semitone
- * low), while few decoders do SBR with 960 samples (FFmpeg does not). This
- * decodes the AUs with faad2 (960 with SBR and PS) and encodes the audio
+ * low), while few decoders do SBR with 960 samples (FFmpeg only from 9.0
+ * on). This decodes the AUs - with faad2, or with the AAC decoder of FFmpeg 9
+ * and later, as the build chose (DVBDAB_AAC_DECODER) - and encodes the audio
  * again as AAC-LC with 1024 samples per frame (libavcodec), at the output
  * rate of the subchannel. AUs that were lost become silence of their length:
  * the output runs on in real time.
  *
- * Built only with faad2 and libavcodec (DVBDAB_WITH_TRANSCODE); available()
- * says so.
+ * Built only with a decoder and libavcodec (DVBDAB_WITH_TRANSCODE);
+ * available() says so.
  */
 class AacTranscoder {
 public:

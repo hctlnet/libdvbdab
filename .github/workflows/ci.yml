@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   tests:
-    name: ${{ matrix.cxx }}, transcoding ${{ matrix.transcode }}
+    name: ${{ matrix.cxx }}, transcoding ${{ matrix.transcode }}${{ matrix.ffmpeg && format(', decoder FFmpeg {0}', matrix.ffmpeg) || '' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -19,6 +19,9 @@ jobs:
           - { cc: gcc, cxx: g++, transcode: "ON" }
           - { cc: clang, cxx: clang++, transcode: "ON" }
           - { cc: gcc, cxx: g++, transcode: "OFF" }
+          # the AAC decoder of FFmpeg 9 instead of faad2 (DVBDAB_AAC_DECODER),
+          # a minimal FFmpeg built here next to the 6.1 of the distribution
+          - { cc: gcc, cxx: g++, transcode: "ON", ffmpeg: "9.1", ffmpeg_sha1: 41bb2d1c42453bb735ca2a8f8745bd3a84e0f91d }
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
@@ -26,11 +29,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config zlib1g-dev libpugixml-dev \
             libfaad-dev libavcodec-dev libavutil-dev
+      - name: FFmpeg ${{ matrix.ffmpeg }}, cached
+        if: matrix.ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-${{ matrix.ffmpeg }}-aac-minimal
+      - name: FFmpeg ${{ matrix.ffmpeg }}, built (avcodec and avutil, the AAC decoder and encoder)
+        if: matrix.ffmpeg && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o ffmpeg.tar.bz2 https://ffmpeg.org/releases/ffmpeg-${{ matrix.ffmpeg }}.tar.bz2
+          echo "${{ matrix.ffmpeg_sha1 }}  ffmpeg.tar.bz2" | sha1sum -c
+          tar xjf ffmpeg.tar.bz2
+          cd ffmpeg-${{ matrix.ffmpeg }}
+          ./configure --prefix="$HOME/ffmpeg" --enable-static --disable-shared --enable-pic --disable-all \
+            --disable-autodetect --disable-x86asm --enable-avcodec --enable-avutil \
+            --enable-decoder=aac --enable-encoder=aac --disable-programs --disable-doc
+          make -j"$(nproc)" install
       # everything with -Wall -Wextra as errors, under ASan and UBSan
       - name: Build
         run: |
+          extra=""
+          if [ -n "${{ matrix.ffmpeg }}" ]; then extra="-DCMAKE_PREFIX_PATH=$HOME/ffmpeg -DDVBDAB_AAC_DECODER=FFMPEG"; fi
           cmake -S . -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-            -DDVBDAB_SANITIZE=ON -DDVBDAB_TRANSCODE=${{ matrix.transcode }} \
+            -DDVBDAB_SANITIZE=ON -DDVBDAB_TRANSCODE=${{ matrix.transcode }} $extra \
             -DCMAKE_C_FLAGS=-Werror -DCMAKE_CXX_FLAGS=-Werror
           cmake --build build -j"$(nproc)"
       - name: Tests

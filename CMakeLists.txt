@@ -86,6 +86,7 @@ add_library(dvbdab STATIC
     src/output/ts_tables.cpp
     src/output/dab_stream_processor.cpp
     src/output/aac_transcoder.cpp
+    src/utils/rs_dabplus.cpp
     src/ts_scanner.cpp
     src/dvbdab_c.cpp
     src/etina_pipeline.cpp
@@ -98,21 +99,50 @@ target_include_directories(dvbdab PUBLIC
 find_package(ZLIB REQUIRED)
 target_link_libraries(dvbdab pthread ZLIB::ZLIB ${PUGIXML_LIBRARIES})
 
-# DAB+ transcoding (DVBDAB_AAC_TRANSCODE): faad2 decodes the 960-sample AUs
-# with SBR/PS, libavcodec encodes AAC-LC; both found, it is built in. faad2 is
-# GPL version 2 or later, which goes with the GPL of the library.
-# -DDVBDAB_TRANSCODE=AUTO (built in when both are found), ON (they must be
-# there) or OFF. Without it DAB+ comes out as it is (ADTS or LATM), and a
-# player that takes its frames of 960 samples for 1024 plays it too slow.
-set(DVBDAB_TRANSCODE "AUTO" CACHE STRING "DAB+ transcoding with faad2 and libavcodec: AUTO, ON or OFF")
+# DAB+ transcoding (DVBDAB_AAC_TRANSCODE): the 960-sample AUs are decoded with
+# SBR/PS and encoded again as AAC-LC by libavcodec. The decoder
+# (DVBDAB_AAC_DECODER): FFMPEG - the AAC decoder of libavcodec, which decodes
+# HE-AAC with 960-sample frames from FFmpeg 9.0 on (libavcodec 63); FAAD2 -
+# faad2 (GPL version 2 or later, which goes with the GPL of the library);
+# AUTO (the default) - FFmpeg when the libavcodec found is 63 or later, else
+# faad2. -DDVBDAB_TRANSCODE=AUTO (built in when a decoder and libavcodec are
+# found), ON (they must be there) or OFF. Without it DAB+ comes out as it is
+# (ADTS or LATM), and a player that takes its frames of 960 samples for 1024
+# plays it too slow.
+set(DVBDAB_TRANSCODE "AUTO" CACHE STRING "DAB+ transcoding with libavcodec: AUTO, ON or OFF")
 set_property(CACHE DVBDAB_TRANSCODE PROPERTY STRINGS AUTO ON OFF)
+set(DVBDAB_AAC_DECODER "AUTO" CACHE STRING "Decoder of DAB+ for transcoding: AUTO, FFMPEG (FFmpeg 9 or later) or FAAD2")
+set_property(CACHE DVBDAB_AAC_DECODER PROPERTY STRINGS AUTO FFMPEG FAAD2)
 set(DVBDAB_PC_LIBS "")
 if(NOT DVBDAB_TRANSCODE STREQUAL "OFF")
-    pkg_check_modules(FAAD2 QUIET faad2)
     pkg_check_modules(LIBAV QUIET libavcodec libavutil)
-    if(FAAD2_FOUND AND LIBAV_FOUND)
+    set(DVBDAB_DEC "")
+    if(LIBAV_FOUND)
+        string(REGEX MATCH "^[0-9]+" DVBDAB_LAVC_MAJOR "${LIBAV_libavcodec_VERSION}")
+        if(DVBDAB_AAC_DECODER STREQUAL "FFMPEG" AND DVBDAB_LAVC_MAJOR LESS 63)
+            message(FATAL_ERROR "DVBDAB_AAC_DECODER=FFMPEG needs libavcodec 63 (FFmpeg 9) or later, "
+                                "found ${LIBAV_libavcodec_VERSION}")
+        endif()
+        if(NOT DVBDAB_AAC_DECODER STREQUAL "FAAD2" AND DVBDAB_LAVC_MAJOR GREATER_EQUAL 63)
+            set(DVBDAB_DEC "FFMPEG")
+        elseif(NOT DVBDAB_AAC_DECODER STREQUAL "FFMPEG")
+            pkg_check_modules(FAAD2 QUIET faad2)
+            if(FAAD2_FOUND)
+                set(DVBDAB_DEC "FAAD2")
+            endif()
+        endif()
+    endif()
+    if(DVBDAB_DEC)
         target_compile_definitions(dvbdab PRIVATE DVBDAB_WITH_TRANSCODE)
-        target_include_directories(dvbdab PRIVATE ${FAAD2_INCLUDE_DIRS} ${LIBAV_INCLUDE_DIRS})
+        set(DVBDAB_DEC_LIBS "")
+        set(DVBDAB_DEC_LDFLAGS "")
+        if(DVBDAB_DEC STREQUAL "FAAD2")
+            target_compile_definitions(dvbdab PRIVATE DVBDAB_DECODER_FAAD2)
+            target_include_directories(dvbdab PRIVATE ${FAAD2_INCLUDE_DIRS})
+            set(DVBDAB_DEC_LIBS ${FAAD2_LINK_LIBRARIES})
+            set(DVBDAB_DEC_LDFLAGS ${FAAD2_LDFLAGS})
+        endif()
+        target_include_directories(dvbdab PRIVATE ${LIBAV_INCLUDE_DIRS})
         # the headers of that libavcodec first: another FFmpeg in a default
         # include directory (/usr/local/include) must not shadow them. Not
         # for /usr/include itself (FFmpeg of Alpine): -isystem puts it before
@@ -121,17 +151,22 @@ if(NOT DVBDAB_TRANSCODE STREQUAL "OFF")
         if(DVBDAB_AVCODEC_INCDIR AND NOT DVBDAB_AVCODEC_INCDIR STREQUAL "/usr/include")
             target_compile_options(dvbdab BEFORE PRIVATE "SHELL:-isystem ${DVBDAB_AVCODEC_INCDIR}")
         endif()
-        target_link_libraries(dvbdab ${FAAD2_LINK_LIBRARIES} ${LIBAV_LINK_LIBRARIES})
+        target_link_libraries(dvbdab ${DVBDAB_DEC_LIBS} ${LIBAV_LINK_LIBRARIES})
         # dvbdab.pc: what it was built against (a static library: its users
         # link these), not a pkg-config lookup of theirs
-        string(JOIN " " DVBDAB_PC_LIBS ${FAAD2_LDFLAGS} ${LIBAV_LDFLAGS})
+        string(JOIN " " DVBDAB_PC_LIBS ${DVBDAB_DEC_LDFLAGS} ${LIBAV_LDFLAGS})
         set(DVBDAB_PC_LIBS " ${DVBDAB_PC_LIBS}")
-        message(STATUS "DAB+ transcoding: faad2 ${FAAD2_VERSION}, libavcodec ${LIBAV_libavcodec_VERSION}")
+        if(DVBDAB_DEC STREQUAL "FAAD2")
+            message(STATUS "DAB+ transcoding: decoder faad2 ${FAAD2_VERSION}, encoder libavcodec ${LIBAV_libavcodec_VERSION}")
+        else()
+            message(STATUS "DAB+ transcoding: decoder and encoder libavcodec ${LIBAV_libavcodec_VERSION}")
+        endif()
     elseif(DVBDAB_TRANSCODE STREQUAL "AUTO")
-        message(WARNING "DAB+ transcoding is not built in: faad2 or libavcodec (with libavutil) not found. "
-                        "-DDVBDAB_TRANSCODE=OFF says that this is meant.")
+        message(WARNING "DAB+ transcoding is not built in: no libavcodec (with libavutil), or one before 63 "
+                        "(FFmpeg 9) and no faad2. -DDVBDAB_TRANSCODE=OFF says that this is meant.")
     else()
-        message(FATAL_ERROR "DVBDAB_TRANSCODE=${DVBDAB_TRANSCODE}, but faad2 or libavcodec (with libavutil) was not found")
+        message(FATAL_ERROR "DVBDAB_TRANSCODE=${DVBDAB_TRANSCODE}, but there is no libavcodec (with libavutil), "
+                            "or one before 63 (FFmpeg 9) and no faad2 (DVBDAB_AAC_DECODER=${DVBDAB_AAC_DECODER})")
     endif()
 else()
     message(STATUS "DAB+ transcoding: off")
@@ -191,6 +226,7 @@ add_executable(test_stream_processor
     src/output/ts_tables.cpp
     src/output/dab_stream_processor.cpp
     src/output/aac_transcoder.cpp
+    src/utils/rs_dabplus.cpp
     src/output/dabplus_decoder.cpp
     src/output/dab_mp2_decoder.cpp
     src/output/pad_decoder.cpp
@@ -249,6 +285,7 @@ add_executable(test_audio_extract
     src/parsers/udp_extractor.cpp
     tools/edi_parser.cpp
     src/output/dabplus_decoder.cpp
+    src/utils/rs_dabplus.cpp
     src/output/pad_decoder.cpp
     src/output/charsets.cpp
     src/output/rds_uecp.cpp
@@ -445,6 +482,7 @@ install(FILES
 
 install(FILES
     src/utils/crc_utils.hpp
+    src/utils/rs_dabplus.hpp
     src/utils/byte_utils.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dvbdab/utils
 )

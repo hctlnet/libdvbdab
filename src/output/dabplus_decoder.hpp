@@ -94,6 +94,12 @@ public:
     // first frame (the header) is lost.
     bool feedFrame(const uint8_t* data, size_t len, int64_t frame_no);
 
+    // The same for a frame that came with errors (damaged: the CRC over the
+    // data of its ETI frame did not match): the Reed-Solomon code of the
+    // superframe corrects up to 5 wrong bytes in each code word once the
+    // superframe is whole, the CRC of each AU drops what is left
+    bool feedFrame(const uint8_t* data, size_t len, int64_t frame_no, bool damaged);
+
     // Reset decoder state
     void reset();
 
@@ -118,6 +124,9 @@ public:
     size_t getAusLost() const { return aus_lost_; }               // AUs in lost frames
     size_t getSuperframesNoHeader() const { return sf_no_header_; } // first frame lost
     size_t getSyncLosses() const { return sync_losses_; }
+    size_t getRsCorrected() const { return rs_corrected_; }       // bytes the RS code corrected
+    size_t getRsFailed() const { return rs_failed_; }             // RS code words beyond correction
+    size_t getHeadersRepaired() const { return headers_repaired_; } // headers the RS code made right
     size_t getLabelCount() const;      // dynamic labels that came whole
     size_t getPadCrcErrors() const;    // PAD data groups dropped by their CRC
 
@@ -138,7 +147,7 @@ private:
     void processSuperframe();
 
     // Frame idx (0-4) of the superframe being collected
-    void storeFrame(const uint8_t* data, int idx);
+    void storeFrame(const uint8_t* data, int idx, bool damaged = false);
 
     // Process the superframe being collected, if it has a frame
     void finishSuperframe();
@@ -175,6 +184,15 @@ private:
     size_t aus_lost_ = 0;
     size_t sf_no_header_ = 0;
     size_t sync_losses_ = 0;
+    size_t rs_corrected_ = 0;
+    size_t rs_failed_ = 0;
+    size_t headers_repaired_ = 0;
+
+    // The first frame of the superframe being collected has a header whose
+    // FireCode did not match: kept, as the RS code of the whole superframe may
+    // correct it; checked again once the superframe is whole
+    bool header_unchecked_ = false;
+    uint8_t damaged_mask_ = 0;   // frames of the superframe that came with errors (bit 0..4)
 
     // Output buffer for ADTS frame
     std::array<uint8_t, 2048> output_buf_;

@@ -493,9 +493,13 @@ void TsMuxer::outputPes(uint16_t pid, const uint8_t* data, size_t len, int64_t p
 
         if (first && insert_pcr) {
             // First packet with adaptation field containing PCR
-            // Adaptation field: length(1) + flags(1) + PCR(6) = 8 bytes
+            // Adaptation field: length(1) + flags(1) + PCR(6) = 8 bytes, and
+            // stuffing bytes after the PCR when the PES is shorter than the
+            // rest of the packet: the payload ends where the PES ends (a short
+            // PES comes after a gap in the audio)
+            size_t stuffing = remaining < TS_MUXER_PACKET_SIZE - 12 ? TS_MUXER_PACKET_SIZE - 12 - remaining : 0;
             packet[3] = 0x30 | (cc & 0x0F);  // adaptation + payload
-            packet[4] = 7;  // adaptation_field_length
+            packet[4] = static_cast<uint8_t>(7 + stuffing);  // adaptation_field_length
             packet[5] = 0x10;  // PCR_flag = 1
 
             // PCR (in 27 MHz units): base (33 bits, 90 kHz) + 6 reserved +
@@ -510,7 +514,8 @@ void TsMuxer::outputPes(uint16_t pid, const uint8_t* data, size_t len, int64_t p
             packet[10] = ((pcr_base & 1) << 7) | 0x7E | ((pcr_ext >> 8) & 0x01);
             packet[11] = pcr_ext & 0xFF;
 
-            size_t payload_start = 12;
+            // (the stuffing bytes after the PCR are 0xFF already)
+            size_t payload_start = 12 + stuffing;
             size_t payload_len = TS_MUXER_PACKET_SIZE - payload_start;
             size_t to_copy = std::min(remaining, payload_len);
             std::copy(pes.data() + offset, pes.data() + offset + to_copy, packet + payload_start);

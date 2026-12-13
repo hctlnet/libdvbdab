@@ -5,8 +5,8 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 ## Features
 
 - **DAB/DAB+ Audio Decoding**
-  - DAB+ (HE-AAC v2) superframe decoding: FireCode sync, AU CRC check (no
-    Reed-Solomon correction)
+  - DAB+ (HE-AAC v2) superframe decoding: FireCode sync, Reed-Solomon
+    correction of superframes with damaged frames (2.12 on), AU CRC check
   - DAB (MPEG-1 Layer II) frame extraction
   - Dynamic labels (DLS) from the PAD of DAB+ and DAB (MPEG Layer II) audio:
     data groups checked by their CRC, a label only when all its segments
@@ -20,6 +20,16 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     envelopes relative to the AU before, the rest waits for the next
     superframe), one without its first frame (the header) is lost.
   - The PTS keep the time line: lost AUs and MP2 frames leave a gap.
+  - Wrong bytes (2.12 on): each DAB+ superframe carries a Reed-Solomon code,
+    RS(120, 110), that corrects up to 5 wrong bytes in each of its code words
+    (ETSI TS 102 563 clause 6). An ETI frame from ETI-NA or TS NI whose data
+    CRC does not match (its header CRC does) no longer counts as lost for the
+    DAB+ subchannels: their data goes on marked as damaged, the RS code of
+    the whole superframe corrects it - a damaged superframe header among it -
+    and the CRC of each AU drops what is left. Frames that came right are not
+    touched. For MP2 and data subchannels such a frame is lost, as before.
+    A TS NI frame with a lost TS packet comes out shortened: the subchannels
+    before the gap are whole and taken, the ones after it fail their AU CRC.
   - EDI without PFT FEC: of an AF packet with lost PF fragments the
     subchannels whose bytes came are still taken (the TAG items of the last
     complete AF packet locate them); the others are marked
@@ -33,10 +43,15 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
   - `DVBDAB_AAC_LATM`: the AUs as they came, in LATM/LOAS (stream type 0x11)
     with the AudioSpecificConfig of the subchannel (frameLengthFlag, SBR and
     PS signalled explicitly), PTS in real time. Few decoders do SBR with 960
-    samples; FFmpeg does not (24 kHz core only).
-  - `DVBDAB_AAC_TRANSCODE`: decoded with faad2 (960 with SBR and PS) and
+    samples; FFmpeg before 9.0 does not (24 kHz core only).
+  - `DVBDAB_AAC_TRANSCODE`: decoded (960 with SBR and PS) - with the AAC
+    decoder of FFmpeg 9 or later, or with faad2 (`DVBDAB_AAC_DECODER`) - and
     encoded again with libavcodec as AAC-LC in ADTS, 128 kbit/s per channel:
     plays right with any decoder; lost AUs become silence of their length.
+    After lost AUs, or one that did not decode, the decoder starts anew: SBR
+    and PS code their envelopes as differences to the frame before, and an AU
+    decoded on the state of a frame before the gap gives levels far beyond
+    full scale (2.12 on; before, a stream with losses had loud bursts).
     It costs about a tenth of a CPU core per service, so only the services
     whose PMT or audio PID is wanted are transcoded
     (`dvbdab_streamer_set_wanted_pids()`; all until it is called).
@@ -168,8 +183,18 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 - CMake 3.20+
 - zlib
 - pugixml
-- Optional, for `DVBDAB_AAC_TRANSCODE`: faad2 and libavcodec/libavutil
-  (found with pkg-config)
+- Optional, for `DVBDAB_AAC_TRANSCODE`: libavcodec/libavutil, and as the
+  decoder of DAB+ either that libavcodec in version 63 (FFmpeg 9) or later
+  (its AAC decoder does HE-AAC with 960-sample frames from FFmpeg 9.0 on) or
+  faad2 (found with pkg-config). Another FFmpeg than the one pkg-config
+  finds first - FFmpeg 9 built by hand next to an older one of the
+  distribution, say: `-DCMAKE_PREFIX_PATH=<its prefix>` (a `PKG_CONFIG_PATH`
+  in the environment is searched before it, so it must not name the other
+  one), and `-DDVBDAB_AAC_DECODER=FFMPEG` to stop when it is not taken; its
+  headers then come before those of any other FFmpeg. A minimal one is
+  enough: `./configure --disable-all --enable-avcodec --enable-avutil
+  --enable-decoder=aac --enable-encoder=aac --enable-pic` (and
+  `--enable-static --disable-shared` for a static one).
 
 ### Compile
 
@@ -181,7 +206,8 @@ cmake --build build
 | Option | Default | |
 |--------|---------|---|
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | |
-| `DVBDAB_TRANSCODE` | `AUTO` | DAB+ transcoding: `AUTO` builds it in when faad2 and libavcodec are found (and warns when not), `ON` requires them, `OFF` leaves it out |
+| `DVBDAB_TRANSCODE` | `AUTO` | DAB+ transcoding: `AUTO` builds it in when libavcodec and a decoder are found (and warns when not), `ON` requires them, `OFF` leaves it out |
+| `DVBDAB_AAC_DECODER` | `AUTO` | the decoder of DAB+ for transcoding (2.12 on): `FFMPEG` - the AAC decoder of libavcodec, which must be 63 (FFmpeg 9) or later; `FAAD2` - faad2; `AUTO` - FFmpeg when the libavcodec found is 63 or later, else faad2 |
 | `DVBDAB_WARNINGS` | `ON` | `-Wall -Wextra`; everything builds without a warning |
 | `DVBDAB_SANITIZE` | `OFF` | ASan and UBSan, for the tests |
 | `DVBDAB_FUZZ` | `OFF` | a fuzzing build, see [fuzz/README.md](fuzz/README.md) - never to be installed: checksums are not checked in it |
@@ -203,7 +229,8 @@ This installs (under `/usr/local` by default):
 ### Link Against Library
 
 The library is static, so its user links what it was built against as well:
-pugixml, zlib, the C++ runtime and, with transcoding, faad2 and libavcodec.
+pugixml, zlib, the C++ runtime and, with transcoding, libavcodec (and faad2
+when it is the decoder).
 `dvbdab.pc` lists all of it:
 
 ```bash
@@ -333,8 +360,9 @@ frames missing by their counter, ETI-NA and TS NI frames with a bad CRC, EDI
 frames put together from incomplete packets, TS packets.
 `dvbdab_streamer_get_service_stats()` has the same for one service: frames,
 audio units (DAB+ AUs, MP2 frames), the ones lost or dropped by their CRC,
-what the transcoder could not decode, dynamic labels, and what the service
-is put out as. Both take the size of the caller's structure, so a program
+what the transcoder could not decode, dynamic labels, what the Reed-Solomon
+code of the DAB+ superframes corrected (2.12 on), and what the service is
+put out as. Both take the size of the caller's structure, so a program
 built with an older header keeps working. [examples/streamer.c](examples/streamer.c)
 prints them.
 
@@ -368,6 +396,7 @@ asked at compile time:
 | `DVBDAB_HAVE_SERVICE_INFO` | 2.5.0 | language and programme type of a service, country and LTO of the ensemble, `dvbdab_streamer_get_time()` |
 | `DVBDAB_HAVE_LOGOS` | 2.6.0 | `dvbdab_streamer_set_logo_callback()` |
 | `DVBDAB_HAVE_AAC_LC_AND_LATM` | 2.11.0 | `DVBDAB_AAC_LC_AND_LATM`, `DVBDAB_OUT_AAC_LC_AND_LATM`, `DVBDAB_OUT_ADTS_AND_LATM` |
+| `DVBDAB_HAVE_RS` | 2.12.0 | the RS code of the DAB+ superframes; `rs_corrected`, `rs_failed`, `headers_repaired` of the service statistics |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 
@@ -529,7 +558,8 @@ later.
 
 Versions up to 2.4.0 were published under the MIT License.
 
-A library built with transcoding contains faad2 (GPL version 2 or later) and
-uses libavcodec (LGPL 2.1 or later, or GPL, depending on how it was
-configured); both go with the licence of the library.
+A library built with transcoding uses libavcodec (LGPL 2.1 or later, or
+GPL, depending on how it was configured) and, with faad2 as its decoder,
+contains faad2 (GPL version 2 or later); both go with the licence of the
+library.
 `-DDVBDAB_TRANSCODE=OFF` builds a library without them.

@@ -5,6 +5,7 @@
 #include "dabplus_decoder.hpp"
 #include "pad_decoder.hpp"
 #include "../utils/crc_utils.hpp"
+#include "../utils/rs_dabplus.hpp"
 #include "../logging.h"
 #include <algorithm>
 
@@ -206,13 +207,14 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len) {
     return feedFrame(data, len, next_frame_);
 }
 
-void DabPlusDecoder::storeFrame(const uint8_t* data, int idx) {
+void DabPlusDecoder::storeFrame(const uint8_t* data, int idx, bool damaged) {
     size_t offset = idx * frame_size_;
     if (superframe_buf_.size() < frame_size_ * 5) {
         superframe_buf_.resize(frame_size_ * 5);
     }
     std::copy(data, data + frame_size_, superframe_buf_.data() + offset);
     sf_mask_ |= 1u << idx;
+    if (damaged) damaged_mask_ |= 1u << idx;
 }
 
 void DabPlusDecoder::finishSuperframe() {
@@ -220,9 +222,15 @@ void DabPlusDecoder::finishSuperframe() {
         processSuperframe();
     }
     sf_mask_ = 0;
+    damaged_mask_ = 0;
+    header_unchecked_ = false;
 }
 
 bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no) {
+    return feedFrame(data, len, frame_no, false);
+}
+
+bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no, bool damaged) {
     // A DAB+ subchannel is a multiple of 8 kbit/s: 24 bytes per frame each
     if (len < 24 || len % 24 != 0) {
         return false;
@@ -274,12 +282,20 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no
             idx %= 5;
         }
         // The first frame of a superframe starts with its header: a FireCode
-        // that does not match there means the alignment is lost
+        // that does not match there means the alignment is lost - unless the
+        // frame came damaged: then the header may be wrong, the RS code of the
+        // superframe may correct it, and it is checked again once the
+        // superframe is whole
         if (idx == 0 && !checkFireCode(data)) {
-            synced_ = false;
-            sync_losses_++;
+            if (damaged) {
+                header_unchecked_ = true;
+                storeFrame(data, 0, true);
+            } else {
+                synced_ = false;
+                sync_losses_++;
+            }
         } else {
-            storeFrame(data, static_cast<int>(idx));
+            storeFrame(data, static_cast<int>(idx), damaged);
         }
     }
 
@@ -291,7 +307,8 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no
         synced_ = true;
         sf_start_ = frame_no;
         sf_mask_ = 0;
-        storeFrame(data, 0);
+        damaged_mask_ = 0;
+        storeFrame(data, 0, damaged);
         if (frame_count_ <= 10) {
             LOG_DEBUG(DABPLUS, "FireCode SYNC at frame " << frame_count_);
         }
@@ -315,10 +332,32 @@ void DabPlusDecoder::processSuperframe() {
         return;
     }
 
-    superframe_count_++;
-
     uint8_t* sf = superframe_buf_.data();
     int s = bitrate_ / 8;  // RS columns
+
+    // A whole superframe with a frame that came damaged: its RS code (ETSI
+    // TS 102 563 clause 6) corrects up to 5 wrong bytes in each of its s code
+    // words, the header among them. (Frames that came right need nothing;
+    // with a frame lost each code word misses 24 bytes, more than it can
+    // restore.)
+    if (damaged_mask_ && sf_mask_ == 0x1f && s > 0 &&
+        superframe_buf_.size() >= static_cast<size_t>(120 * s)) {
+        RsSuperframeResult rs = rsDabPlusSuperframe(sf, static_cast<size_t>(s));
+        rs_corrected_ += rs.corrected;
+        rs_failed_ += rs.failed;
+    }
+    if (header_unchecked_) {
+        if (sf_mask_ != 0x1f || !checkFireCode(sf)) {
+            // a damaged header the code did not correct: the superframe is
+            // lost; the alignment stays (its frame came damaged, it says
+            // nothing about where superframes begin)
+            aus_lost_ += params_.num_aus;
+            return;
+        }
+        headers_repaired_++;
+    }
+
+    superframe_count_++;
     size_t audio_super_frame_size = frame_size_ * 5 - s * 10;  // Exclude RS parity
 
     if (superframe_count_ <= 3) {

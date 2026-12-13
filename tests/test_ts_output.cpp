@@ -578,6 +578,35 @@ int main() {
     }
 
     {
+        // a short PES (after a gap in the audio) in the one packet that has the
+        // PCR: the payload ends where the PES ends, the rest is stuffing in the
+        // adaptation field
+        TsMuxer m;
+        std::vector<std::vector<uint8_t>> pkts;
+        m.setOutput([&](const uint8_t* d, size_t len) {
+            for (size_t i = 0; i + 188 <= len; i += 188) pkts.emplace_back(d + i, d + i + 188);
+        });
+        TsService sv{};
+        sv.sid = 0x1000; sv.pmt_pid = 0x100; sv.audio_pid = 0x1000; sv.dabplus = true; sv.subchannel_id = 0;
+        m.addService(sv);
+        std::vector<uint8_t> frame(40, 0x21);
+        frame[0] = 0xFF; frame[1] = 0xF1;
+        m.feedAudioFrame(static_cast<uint16_t>(0x1000), frame.data(), frame.size(), 90000);
+        m.feedAudioFrame(static_cast<uint16_t>(0x1000), frame.data(), frame.size(), 90000 + 90000);   // a gap: the first PES goes out alone
+        size_t checked = 0;
+        bool exact = true;
+        for (const auto& k : pkts) {
+            uint16_t pid = static_cast<uint16_t>(((k[1] & 0x1F) << 8) | k[2]);
+            if (pid != 0x1000 || !(k[1] & 0x40) || !(k[3] & 0x20)) continue;
+            size_t pl = 5 + k[4];
+            size_t pes_len = 6 + static_cast<size_t>((k[pl + 4] << 8) | k[pl + 5]);
+            exact = exact && (k[5] & 0x10) && 188 - pl == pes_len;
+            checked++;
+        }
+        check(checked == 1 && exact, "a short PES with the PCR: its packet ends with the PES, stuffed in the adaptation field");
+    }
+
+    {
         // DAB+ in both forms (DVBDAB_AAC_LC_AND_LATM): the audio as with
         // transcoding (ADTS where the library has no transcoder) and the AUs
         // as they came in LATM on the latm_pid, a second audio stream

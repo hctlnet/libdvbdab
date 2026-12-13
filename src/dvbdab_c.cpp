@@ -449,15 +449,16 @@ static void auto_start_services_if_ready(dvbdab_streamer* s) {
 // All formats produce ETI frames that are processed identically here
 // Called via eti_callback from EnsembleManager
 static void process_eti_frame(dvbdab_streamer* s, const StreamKey& key, const uint8_t* eti_ni, size_t len,
-                              uint64_t invalid_scids) {
+                              uint64_t invalid_scids, uint64_t damaged_scids) {
     if (!s->processor_initialized || !s->processor) return;
     // the time of the ensemble, for the TDT
     int64_t utc_ms;
     s->stream_key = key;
     if (s->manager && s->manager->getUtc(key, utc_ms)) s->processor->setUtc(utc_ms);
     // Feed to unified processor - handles audio + EPG + TS muxing; the
-    // subchannels in invalid_scids did not come in this frame
-    s->processor->feedEtiFrame(eti_ni, len, invalid_scids);
+    // subchannels in invalid_scids did not come in this frame, those in
+    // damaged_scids came with errors
+    s->processor->feedEtiFrame(eti_ni, len, invalid_scids, damaged_scids);
 }
 
 extern "C" { // Resume C API
@@ -525,6 +526,9 @@ int dvbdab_streamer_get_service_stats(dvbdab_streamer_t *streamer, int subchanne
         st.output = in.output;
         st.started = in.started ? 1 : 0;
         st.transcoding = in.transcoding ? 1 : 0;
+        st.rs_corrected = in.rs_corrected;
+        st.rs_failed = in.rs_failed;
+        st.headers_repaired = in.headers_repaired;
         memcpy(stats, &st, size < sizeof(st) ? size : sizeof(st));
         return 0;
     } catch (...) {
@@ -599,10 +603,10 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
             });
 
             // ETI callback from EnsembleManager -> shared ETI processing for audio
-            s->manager->setEtiExCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
-                                          uint64_t invalid_scids) {
+            s->manager->setEtiCheckedCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
+                                          uint64_t invalid_scids, uint64_t damaged_scids) {
                 if (key.ip != static_cast<uint32_t>(s->config.pid) || key.port != 0) return;
-                process_eti_frame(s, key, data, len, invalid_scids);
+                process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
             });
             break;
 
@@ -649,10 +653,10 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
             });
 
             // ETI callback from EnsembleManager -> shared ETI processing
-            s->manager->setEtiExCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
-                                          uint64_t invalid_scids) {
+            s->manager->setEtiCheckedCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
+                                          uint64_t invalid_scids, uint64_t damaged_scids) {
                 if (key.ip != s->config.filter_ip || key.port != s->config.filter_port) return;
-                process_eti_frame(s, key, data, len, invalid_scids);
+                process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
             });
             break;
 
@@ -690,10 +694,10 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
             });
 
             // ETI callback from EnsembleManager -> shared ETI processing for audio
-            s->manager->setEtiExCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
-                                          uint64_t invalid_scids) {
+            s->manager->setEtiCheckedCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
+                                          uint64_t invalid_scids, uint64_t damaged_scids) {
                 if (key.ip != static_cast<uint32_t>(s->config.pid) || key.port != 0) return;
-                process_eti_frame(s, key, data, len, invalid_scids);
+                process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
             });
             break;
 

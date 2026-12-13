@@ -3,6 +3,42 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## Unreleased
+
+Input
+- The Reed-Solomon code of the DAB+ superframes (RS(120, 110), ETSI TS
+  102 563 clause 6) corrects up to 5 wrong bytes in each code word. An ETI
+  frame from ETI-NA or TS NI with a right header and a wrong data CRC was
+  lost for all its subchannels; DAB+ subchannels now take its data marked as
+  damaged, the RS code corrects it once the superframe is whole (its header
+  too, which keeps the alignment), and the AU CRC drops what is left. MP2 and
+  data subchannels treat such a frame as lost, as before. Measured on 90 s of
+  an ensemble in TS NI: one byte changed in every 211th TS packet lost 29 %
+  of the AUs before, none now; one TS packet in 97 lost 63 % before, 6 % in
+  the first subchannel now (the subchannels before the gap of a shortened
+  frame are whole).
+- The service statistics count it: `rs_corrected`, `rs_failed`,
+  `headers_repaired` (`DVBDAB_HAVE_RS`); `EtiFrameCheckedCallback` of the C++
+  API tells damaged subchannels next to lost ones.
+
+Output
+- Transcoding: after lost AUs, or one that did not decode, the decoder of
+  the transcoder starts anew. It decoded on, and SBR and PS, which code
+  their envelopes as differences to the frame before, made the first AUs
+  after a gap many times louder than full scale: a stream with losses had
+  loud bursts (with faad2 up to 32 dB, with FFmpeg up to 68 dB above full
+  scale). The time line stays: what the decoder held back is silence.
+- A short PES with the PCR in its only TS packet (after a gap in the audio)
+  had 0xFF bytes in the payload after it; they are stuffing in the
+  adaptation field now.
+
+Build
+- `DVBDAB_AAC_DECODER`: the decoder of DAB+ for transcoding - `FFMPEG`, the
+  AAC decoder of libavcodec 63 (FFmpeg 9) or later, which does HE-AAC with
+  960-sample frames; `FAAD2`; `AUTO` (the default) takes FFmpeg when the
+  libavcodec found is 63 or later, else faad2. On two DAB+ services the two
+  decoders give the same level, SBR band and stereo.
+
 ## 2.11.0
 
 Output
