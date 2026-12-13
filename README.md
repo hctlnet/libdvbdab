@@ -95,11 +95,18 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     label (DAB has up to 128) goes out whole in parts of up to 64, cut at
     words, each on for 6 s in turn as a new RadioText. The programme guide
     (EIT schedule) stays apart.
-  - The whole label as it is (UTF-8, up to 250 bytes) in a UECP frame of
-    its own after these: a manufacturer's specific command (MEC 0x2D) with
-    the designation `dl` and the command 0x01. A receiver that knows it has
-    the label in one piece and with characters RDS has none for; others
-    skip the frame (Kodi does).
+  - The whole label in a UECP frame of its own after these, as UECP carries
+    a dynamic label of DAB (IEC 62106-10: "DAB dynamic label message", MEC
+    0xAA): the DAB character set and up to 128 bytes of text, as on DAB
+    itself - in EBU Latin when that has all its characters, else UTF-8 or
+    UCS-2, so a label that came from DAB goes whole. Its DL Plus tags follow
+    as they are, in a "DAB dynamic label command" (MEC 0x48) with the DL Plus
+    tags command of ETSI TS 102 980; a label that ended is removed with
+    command 1. A receiver that reads these has the label in one piece, with
+    characters RDS has none for, and tags RT+ has no room for.
+  - The same label once more (UTF-8, up to 250 bytes) as a manufacturer's
+    specific command (MEC 0x2D) with the designation `dl` and the command
+    0x01, for receivers made before 2.10.0 that read that.
   - The slideshow of a service (MOT in the X-PAD of its audio, ETSI TS 101
     499: JPEG or PNG, usually 320x240 - what stations send differs: the cover
     of the title that plays, the programme that is on, news, traffic, their
@@ -109,6 +116,17 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     the pieces. The slide that is on goes out at once and again every 20 s;
     only for services someone takes (the wanted PIDs). A TS has no other
     place for it, and a receiver that reads RDS skips these frames.
+  - The slideshow also as the slideshow of RDS2 (IEC 62106-6:2023, annex F:
+    the ODA 0xFF80), the way an RDS2 encoder takes it over UECP (IEC
+    62106-10:2021, A.8): the image as a file of the RDS2 file transfer (MEC
+    0x55, 246 bytes per frame; slide S of 0..15 is the file 4 * S, a new
+    image of a slide has the next version), the assignment of pipe 0 to the
+    ODA (MEC 0x51) and the directory trigger group (MEC 0x56) that says
+    which slide is on - sent once the file of the slide is out, then every
+    2 s. Each new image is the next slide. The images go as DAB sent them:
+    one can be larger than the 16 000 bytes that annex has for a slide (DAB
+    has up to 50 kB), and the texts of a slide are not used. The `dl` pieces
+    above stay for receivers made before 2.10.0.
   - The DL Plus tags of a label as RadioText Plus (RT+, application 0x4BD7):
     a second UECP frame after the RadioText, with the ODA configuration
     (MEC 0x40) and two tags per ODA data message (MEC 0x46), as Kodi reads

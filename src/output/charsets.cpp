@@ -2,7 +2,9 @@
 
 #include "charsets.hpp"
 
+#include <algorithm>
 #include <map>
+#include <vector>
 
 namespace dvbdab {
 
@@ -145,6 +147,50 @@ bool dabLabelToUtf8(const uint8_t* data, size_t len, uint8_t charset, std::strin
     default:
         return false;
     }
+}
+
+std::string utf8ToDabLabel(const std::string& utf8, size_t max, uint8_t& charset) {
+    // (codes below 0x20 are not characters of a text: the end, breaks)
+    static const std::map<uint32_t, uint8_t> to_ebu = [] {
+        std::map<uint32_t, uint8_t> m;
+        for (int b = 0xFF; b >= 0x20; b--)
+            if (EBU_LATIN[b] != SKIP) m[EBU_LATIN[b]] = static_cast<uint8_t>(b);
+        return m;
+    }();
+    std::vector<uint32_t> cps;
+    std::vector<size_t> ends;   // where each character ends in utf8
+    for (size_t i = 0; i < utf8.size();) {
+        cps.push_back(nextUtf8(utf8, i));
+        ends.push_back(i);
+    }
+    std::string ebu;
+    for (uint32_t cp : cps) {
+        auto it = to_ebu.find(cp);
+        if (it == to_ebu.end()) break;
+        ebu.push_back(static_cast<char>(it->second));
+    }
+    if (ebu.size() == cps.size()) {
+        charset = DAB_CHARSET_EBU_LATIN;
+        ebu.resize(std::min(ebu.size(), max));
+        return ebu;
+    }
+    bool bmp = std::all_of(cps.begin(), cps.end(), [](uint32_t cp) { return cp < 0x10000; });
+    if (utf8.size() > max && bmp && 2 * cps.size() <= max) {
+        charset = DAB_CHARSET_UCS2_BE;
+        std::string ucs;
+        for (uint32_t cp : cps) {
+            ucs.push_back(static_cast<char>(cp >> 8));
+            ucs.push_back(static_cast<char>(cp));
+        }
+        return ucs;
+    }
+    charset = DAB_CHARSET_UTF8;
+    size_t n = 0;
+    for (size_t e : ends) {
+        if (e > max) break;
+        n = e;
+    }
+    return utf8.substr(0, n);
 }
 
 std::string utf8ToRds(const std::string& utf8) {

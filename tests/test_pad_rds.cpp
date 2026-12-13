@@ -9,6 +9,7 @@
 #include "../src/parsers/packet_decoder.hpp"
 #include "../src/utils/crc_utils.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -302,10 +303,26 @@ int main() {
         mux.setRadioTextPlus(0x1000, "Artist - Title", {{4, 0, 5}, {1, 9, 4}}, true, true);
         run(90000 + 200 * 2160);
         check(count(mark) >= 1, "RT+ tags of the RadioText are in the TS");
+        // the whole label as a DAB dynamic label message, its tags as they are in a DL Plus command behind it
+        const Bytes label = {0xAA, 0x0F, 0x00, 'A', 'r', 't', 'i', 's', 't', ' ', '-', ' ', 'T', 'i', 't', 'l', 'e'};
+        const Bytes command = {0x48, 0x08, 0x02, 0x0D, 0x04, 0x00, 0x05, 0x01, 0x09, 0x04};
+        auto at = [&](const Bytes& what, size_t from) {
+            return static_cast<size_t>(std::search(ts.begin() + static_cast<std::ptrdiff_t>(from), ts.end(),
+                                                   what.begin(), what.end()) - ts.begin());
+        };
+        check(at(label, mark) < ts.size() && at(command, at(label, mark)) < ts.size(),
+              "the label and its DL Plus tags are in the TS as UECP has them for DAB");
         mark = ts.size();
         mux.setRadioText(0x1000, "Something else");
         run(90000 + 400 * 2160);
         check(count(mark) == 0, "with a new RadioText the old tags are gone");
+        const Bytes other = {0xAA, 0x0F, 0x00, 'S', 'o', 'm', 'e', 't', 'h', 'i', 'n', 'g', ' ', 'e', 'l', 's', 'e'};
+        check(at(other, mark) < ts.size() && at(command, mark) == ts.size(), "and so is the DL Plus command");
+        mark = ts.size();
+        mux.setRadioText(0x1000, "");
+        run(90000 + 600 * 2160);
+        const Bytes removed = {0x00, 0x00, 0x00, 0x03, 0x48, 0x01, 0x01};
+        check(at(removed, mark) < ts.size(), "no label: the command that removes it");
     }
 
     {
@@ -554,6 +571,185 @@ int main() {
         run(25);
         got = slides();
         check(got.size() == 4 && got[3].image == two, "a slide that is too large or empty leaves the one that is on");
+    }
+
+    {
+        // the label and its DL Plus tags as UECP has them for DAB (IEC 62106-10, G.6 and G.7)
+        auto message = [](const Bytes& frame) {
+            Bytes u;
+            for (size_t i = 1; i + 1 < frame.size(); i++) {
+                if (frame[i] == 0xFD) u.push_back(static_cast<uint8_t>(0xFD + frame[++i]));
+                else u.push_back(frame[i]);
+            }
+            return u.size() > 6 ? Bytes(u.begin() + 4, u.end() - 2) : Bytes();
+        };
+        check(message(uecpDabLabelFrame("DAB Dynamic Label")) ==
+                  Bytes{0xAA, 0x12, 0x00, 0x44, 0x41, 0x42, 0x20, 0x44, 0x79, 0x6E, 0x61, 0x6D,
+                        0x69, 0x63, 0x20, 0x4C, 0x61, 0x62, 0x65, 0x6C},
+              "DAB label: the example of the standard (MEC 0xAA)");
+        check(message(uecpDlPlusFrame({{1, 22, 22}, {4, 50, 10}}, false, true)) ==
+                  Bytes{0x48, 0x08, 0x02, 0x05, 0x01, 0x16, 0x16, 0x04, 0x32, 0x0A},
+              "DL Plus: the example of the standard (MEC 0x48)");
+        check(uecpDlPlusFrame({}, true, true).empty() && message(uecpDabLabelFrame("")) == Bytes{0x48, 0x01, 0x01},
+              "no tags: no command; no label: the command that removes it");
+        // what a receiver reads back
+        auto back = [&](const std::string& text, int charset, size_t bytes) {
+            Bytes m = message(uecpDabLabelFrame(text));
+            std::string out;
+            return m.size() == 3 + bytes && m[0] == 0xAA && m[1] == 1 + bytes && m[2] == charset << 4 &&
+                   dabLabelToUtf8(m.data() + 3, m.size() - 3, static_cast<uint8_t>(charset), out) ? out : std::string("?");
+        };
+        std::string german;
+        for (int i = 0; i < 64; i++) german += "\xC3\xA4" "b";   // 128 characters, 192 bytes of UTF-8
+        check(back(german, DAB_CHARSET_EBU_LATIN, 128) == german,
+              "DAB label: 128 characters of EBU Latin go whole, whatever they take in UTF-8");
+        check(back("Fu\xC3\x9F" "ball \xE2\x82\xAC 5", DAB_CHARSET_EBU_LATIN, 11) == "Fu\xC3\x9F" "ball \xE2\x82\xAC 5",
+              "DAB label: sharp s and the euro sign are in EBU Latin");
+        std::string cjk20, cjk60, cjk100;
+        for (int i = 0; i < 100; i++) {
+            std::string c = {'\xE4', '\xB8', static_cast<char>(0x80 + i % 60)};
+            if (i < 20) cjk20 += c;
+            if (i < 60) cjk60 += c;
+            cjk100 += c;
+        }
+        check(back(cjk20, DAB_CHARSET_UTF8, 60) == cjk20, "DAB label: other characters in UTF-8");
+        check(back(cjk60, DAB_CHARSET_UCS2_BE, 120) == cjk60, "DAB label: in UCS-2 when UTF-8 takes more than 128 bytes");
+        check(back(cjk100, DAB_CHARSET_UTF8, 126) == cjk100.substr(0, 126),
+              "DAB label: one that fits in no character set is cut between two characters");
+    }
+
+    {
+        // the RDS2 slideshow, message by message (IEC 62106-10, A.8)
+        auto message = [](const Bytes& frame) {
+            Bytes u;
+            for (size_t i = 1; i + 1 < frame.size(); i++) {
+                if (frame[i] == 0xFD) u.push_back(static_cast<uint8_t>(0xFD + frame[++i]));
+                else u.push_back(frame[i]);
+            }
+            bool ok = u.size() > 6 && u[3] == u.size() - 6 &&
+                      crc16_ccitt_xor(u.data(), u.size() - 2) == static_cast<uint16_t>(u[u.size() - 2] << 8 | u.back());
+            return ok ? Bytes(u.begin() + 4, u.end() - 2) : Bytes();
+        };
+        Bytes file(UECP_RFT_FRAME + 1);
+        for (size_t i = 0; i < file.size(); i++) file[i] = static_cast<uint8_t>(i);
+        auto frames = uecpRftFileFrames(RDS2_AID_SLIDESHOW, 8, 5, file.data(), file.size());
+        Bytes m1 = frames.size() == 2 ? message(frames[0]) : Bytes(), m2 = frames.size() == 2 ? message(frames[1]) : Bytes();
+        check(m1.size() == 2 + 7 + UECP_RFT_FRAME && m1[0] == 0x55 && m1[1] == 7 + UECP_RFT_FRAME && m1[2] == 0xFF &&
+                  m1[3] == 0x80 && m1[4] == 8 && m1[5] == (5 << 2) && m1[6] == 2 && m1[7] == 0x80 && m1[8] == 1 &&
+                  Bytes(m1.begin() + 9, m1.end()) == Bytes(file.begin(), file.begin() + UECP_RFT_FRAME),
+              "RFT: the first message of a file (MEC 0x55): AID, file ID, version, 2 frames, CRC flag, frame 1");
+        check(m2.size() == 2 + 7 + 1 && m2[1] == 8 && m2[8] == 2 && m2[9] == file.back(),
+              "RFT: the second one with the last byte");
+        check(uecpRftFileFrames(RDS2_AID_SLIDESHOW, 0, 0, file.data(), 0).empty() &&
+                  uecpRftFileFrames(RDS2_AID_SLIDESHOW, 0, 0, Bytes(UECP_RFT_MAX + 1).data(), UECP_RFT_MAX + 1).empty(),
+              "RFT: no frames for an empty file or one that is too large");
+        Bytes big(UECP_RFT_MAX, 0x55);
+        auto most = uecpRftFileFrames(RDS2_AID_SLIDESHOW, 63, 7, big.data(), big.size());
+        Bytes last = most.empty() ? Bytes() : message(most.back());
+        check(most.size() == 666 && last.size() > 8 && (last[5] & 3) == 2 && last[6] == 154 && (last[7] & 3) == 2 &&
+                  last[8] == 154 && last[4] == 63 && (last[5] >> 2) == 7,
+              "RFT: the largest file has 666 frames (10 bits)");
+        check(message(uecpRftAssignFrame(RDS2_AID_SLIDESHOW, 0)) == Bytes{0x51, 0x05, 0x05, 0x70, 0x42, 0xFF, 0x80},
+              "RFT: the assignment of pipe 0 to the slideshow (MEC 0x51)");
+        check(message(uecpSlideshowDirectoryFrame(9, 3, true)) ==
+                  Bytes{0x56, 0xFF, 0x80, 0x00, 0x4B, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00},
+              "slideshow: the directory trigger group (MEC 0x56): T, an image of version 3, slide 9");
+    }
+
+    {
+        // the RDS2 slideshow in the TS: what a receiver makes of it
+        TsMuxer mux;
+        std::vector<uint8_t> rds;
+        mux.setOutput([&](const uint8_t* d, size_t n) {
+            for (size_t i = 0; i + 188 <= n; i += 188) {
+                const uint8_t* t = d + i;
+                if ((((t[1] & 0x1F) << 8) | t[2]) != 0x1100) continue;
+                size_t off = 4 + ((t[3] & 0x20) ? 1 + t[4] : 0);
+                if ((t[1] & 0x40) && off + 9 <= 188) off += 9 + t[off + 8];
+                if (off < 188) rds.insert(rds.end(), t + off, t + 188);
+            }
+        });
+        TsService svc{};
+        svc.sid = 0x1000;
+        svc.pmt_pid = 0x100;
+        svc.audio_pid = 0x1000;
+        svc.rds_pid = 0x1100;
+        mux.addService(svc);
+        struct Seen {
+            std::map<int, Bytes> files;       // file ID * 8 + version -> the file, once whole
+            std::vector<std::array<int, 4>> directories;  // toggle, image, version, slide - in order
+            std::vector<int> order;           // 1: a file was whole, 2: a directory came
+        };
+        auto receive = [&]() {
+            Seen seen;
+            std::map<int, std::map<int, Bytes>> parts;
+            for (size_t i = 0; i < rds.size(); i++) {
+                if (rds[i] != 0xFE) continue;
+                size_t j = i + 1;
+                Bytes u;
+                for (; j < rds.size() && rds[j] != 0xFF; j++) {
+                    if (rds[j] == 0xFD && j + 1 < rds.size()) u.push_back(static_cast<uint8_t>(0xFD + rds[++j]));
+                    else u.push_back(rds[j]);
+                }
+                i = j;
+                if (u.size() < 8 || crc16_ccitt_xor(u.data(), u.size() - 2) !=
+                                        static_cast<uint16_t>(u[u.size() - 2] << 8 | u.back()))
+                    continue;
+                const uint8_t* m = u.data() + 4;
+                if (m[0] == 0x55 && (m[2] << 8 | m[3]) == RDS2_AID_SLIDESHOW) {
+                    int key = (m[4] & 0x3F) * 8 + (m[5] >> 2 & 7);
+                    int total = (m[5] & 3) << 8 | m[6], number = (m[7] & 3) << 8 | m[8];
+                    auto& p = parts[key];
+                    p[number] = Bytes(m + 9, m + 2 + m[1]);
+                    if (static_cast<int>(p.size()) == total) {
+                        Bytes whole;
+                        for (auto& [k, b] : p) whole.insert(whole.end(), b.begin(), b.end());
+                        if (!seen.files.count(key)) seen.order.push_back(1);
+                        seen.files[key] = whole;
+                        p.clear();
+                    }
+                } else if (m[0] == 0x56 && (m[1] << 8 | m[2]) == RDS2_AID_SLIDESHOW) {
+                    seen.directories.push_back({m[4] >> 6 & 1, m[4] >> 3 & 1, m[4] & 7, m[6] & 0x0F});
+                    seen.order.push_back(2);
+                }
+            }
+            return seen;
+        };
+        Bytes one(3000), two(700);
+        for (size_t i = 0; i < one.size(); i++) one[i] = static_cast<uint8_t>(i * 7 + (i % 5 ? 0 : 0xFE));
+        for (size_t i = 0; i < two.size(); i++) two[i] = static_cast<uint8_t>(i ^ 0xA5);
+        int64_t t = 90000;
+        auto run = [&](int seconds) {
+            for (int i = 0; i < seconds * 1000 / 24; i++, t += 2160) mux.tick(t);
+        };
+        mux.setSlide(0x1000, one.data(), one.size());
+        run(2);
+        Seen s = receive();
+        check(s.files.count(0 * 8 + 0) && s.files[0] == one, "slideshow: the image of slide 0, version 0, is whole");
+        check(!s.directories.empty() && s.order.front() == 1 && s.directories[0][1] == 1 && s.directories[0][2] == 0 &&
+                  s.directories[0][3] == 0,
+              "slideshow: the directory says slide 0 is on - only after its file");
+        int toggle = s.directories.empty() ? -1 : s.directories[0][0];
+        size_t before = s.directories.size();
+        run(10);
+        s = receive();
+        check(s.directories.size() >= before + 4 && s.directories.size() <= before + 6,
+              "slideshow: the directory again every 2 s");
+        mux.setSlide(0x1000, two.data(), two.size());
+        run(2);
+        s = receive();
+        check(s.files.count(4 * 8 + 0) && s.files[32] == two && s.directories.back()[3] == 1 &&
+                  s.directories.back()[0] != toggle,
+              "slideshow: another image is slide 1 (file ID 4), the toggle changes");
+        for (int k = 0; k < 15; k++) {
+            Bytes other(100, static_cast<uint8_t>(k));
+            mux.setSlide(0x1000, other.data(), other.size());
+            run(1);
+        }
+        s = receive();
+        check(s.files.count(0 * 8 + 1) && s.files[1] == Bytes(100, 14) && s.directories.back()[3] == 0 &&
+                  s.directories.back()[2] == 1,
+              "slideshow: after 16 slides slide 0 again, its image now version 1");
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

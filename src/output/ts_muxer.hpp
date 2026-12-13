@@ -138,7 +138,9 @@ public:
 
     /**
      * @brief The dynamic label of a service, put out as RDS RadioText on its
-     *        rds_pid (on a change and then every few seconds); "" = none
+     *        rds_pid (on a change and then every few seconds); "" = none.
+     *        RadioText has 64 characters of the RDS character set: the label
+     *        goes whole next to it, as a DAB dynamic label message of UECP.
      * @param sid  Service ID
      * @param text The label (UTF-8)
      */
@@ -152,7 +154,8 @@ public:
      * @param item_toggle, item_running  The two bits of the DL Plus command
      *
      * They go out as RadioText Plus (RT+) with the RadioText: the tags that
-     * are still in it after its cut to 64 characters.
+     * are still in it after its cut to 64 characters. And as they are, in a
+     * DAB dynamic label command, with the whole label.
      */
     void setRadioTextPlus(uint16_t sid, const std::string& text, const std::vector<std::array<uint8_t, 3>>& tags,
                           bool item_toggle, bool item_running);
@@ -287,6 +290,7 @@ private:
         std::vector<uint8_t> frame;
         std::vector<uint8_t> plus_frame;  // its RT+ tags, when it has some
         std::vector<uint8_t> label_frame; // the whole label, for receivers that know that
+        std::vector<uint8_t> dab_frames;  // the whole label and its DL Plus tags, as UECP has them for DAB
         // the DL Plus tags of the label ({content type, start, length - 1} in its characters)
         std::vector<std::array<uint8_t, 3>> tags;
         bool item_toggle{false}, item_running{false};
@@ -300,15 +304,27 @@ private:
     // The slide of a service that is on, in UECP frames for its RDS stream:
     // sent a few frames per tick, and again every SLIDE_REPEAT_PTS for
     // receivers that came later
+    // The frames are those of the "dl" pieces and then those of the RDS2 file
+    // of the slide (rds_uecp.hpp). The directory of the RDS2 slideshow says
+    // which slide is on: sent every SLIDESHOW_DIRECTORY_PTS, and for a new
+    // slide only once its file is out.
     struct Slide {
         uint8_t id{0};
         uint32_t hash{0};
         std::vector<std::vector<uint8_t>> frames;
         size_t next{0};           // the next frame to send; frames.size() = all sent
         int64_t sent_pts{-1};     // when the last one of them went out
+        uint8_t rds2_slide{15};   // the RDS2 slide of the image (0..15; the first one is 0)
+        uint16_t rds2_used{0};    // the slides that had an image, one bit each
+        std::array<uint8_t, 16> rds2_version{};   // the version of the image of each slide
+        bool rds2_toggle{false};
+        std::vector<uint8_t> rds2_directory;      // assignment and directory trigger, in UECP frames
+        std::vector<uint8_t> rds2_pending;        // those of the new slide, until its file is out
+        int64_t rds2_directory_pts{-1};
     };
     std::map<uint16_t, Slide> slides_;
     static constexpr int64_t SLIDE_REPEAT_PTS = 20 * 90000;
+    static constexpr int64_t SLIDESHOW_DIRECTORY_PTS = 2 * 90000;   // F.8.1: at least every 5 s
     static constexpr size_t SLIDE_FRAMES_PER_PES = 5;
     void outputSlides(int64_t pts);
 
