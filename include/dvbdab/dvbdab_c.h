@@ -209,6 +209,13 @@ typedef enum {
  * AUs become silence of their length. Only if dvbdab_aac_transcode() says
  * so, else ADTS */
 #define DVBDAB_AAC_TRANSCODE  2
+/* as DVBDAB_AAC_TRANSCODE, and the AUs as they came (as DVBDAB_AAC_LATM) on
+ * a second audio PID of the service (0x1200 + subchannel ID, stream type
+ * 0x11, after the first one in the PMT): a player takes the first, a host
+ * that decodes DAB+ itself (into a lossless format) the second
+ * (DVBDAB_HAVE_AAC_LC_AND_LATM, 2.11.0 on) */
+#define DVBDAB_AAC_LC_AND_LATM 3
+#define DVBDAB_HAVE_AAC_LC_AND_LATM 1
 /* the streamer has dvbdab_streamer_set_wanted_pids() (2.2.0 on) */
 #define DVBDAB_HAVE_WANTED_PIDS 1
 /* the TS has the dynamic label of each service as RDS RadioText (stream type
@@ -270,7 +277,7 @@ typedef struct {
     uint16_t eid;               /* Ensemble ID for TS output TSID */
 
     /* DAB+ output (DVBDAB_HAVE_AAC_OUTPUT): DVBDAB_AAC_ADTS (0),
-     * DVBDAB_AAC_LATM or DVBDAB_AAC_TRANSCODE */
+     * DVBDAB_AAC_LATM, DVBDAB_AAC_TRANSCODE or DVBDAB_AAC_LC_AND_LATM */
     uint8_t aac_output;
 } dvbdab_streamer_config_t;
 
@@ -393,6 +400,8 @@ typedef struct {
 #define DVBDAB_OUT_ADTS     1    /* DAB+: the AUs in ADTS */
 #define DVBDAB_OUT_LATM     2    /* DAB+: the AUs in LATM/LOAS */
 #define DVBDAB_OUT_AAC_LC   3    /* DAB+: transcoded to AAC-LC (ADTS) */
+#define DVBDAB_OUT_AAC_LC_AND_LATM 4 /* DAB+: AAC-LC, and the AUs in LATM on a second PID */
+#define DVBDAB_OUT_ADTS_AND_LATM   5 /* DAB+: the AUs in ADTS (no transcoder), and in LATM */
 
 typedef struct {
     uint64_t frames;             /* frames of its subchannel that came */

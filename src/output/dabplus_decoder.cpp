@@ -505,6 +505,10 @@ void DabPlusDecoder::processSuperframe() {
         } else if (superframe_count_ <= 3) {
             LOG_TRACE(DABPLUS, "AU" << i << " NOT emitted: au_len=" << au_data_len);
         }
+        if (latm_callback_ && au_data_len > 0 && au_data_len + 32 < latm_buf_.size()) {
+            size_t n = buildLatmFrame(latm_buf_.data(), sf + au_start[i], au_data_len);
+            latm_callback_(latm_buf_.data(), n, sf_start_ * params_.num_aus / 5 + i);
+        }
     }
 }
 

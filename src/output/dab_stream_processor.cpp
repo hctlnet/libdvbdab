@@ -64,6 +64,8 @@ void DabStreamProcessor::setEnsemble(uint16_t eid, const std::string& name, cons
 }
 
 void DabStreamProcessor::setAacOutput(int mode) {
+    latm_copy_ = mode == 3;
+    if (mode == 3) mode = 2;   // the audio as with 2, the AUs as they came next to it
     if (mode == 2 && !AacTranscoder::available()) {
         // said once per streamer: the audio then plays too slow on players
         // that take the 960 samples of an AU for 1024
@@ -95,7 +97,8 @@ void DabStreamProcessor::setWantedPids(const uint16_t* pids, int count) {
 }
 
 bool DabStreamProcessor::isWanted(const TsService& svc) const {
-    return wanted_all_ || wanted_pids_.count(svc.pmt_pid) != 0 || wanted_pids_.count(svc.audio_pid) != 0;
+    return wanted_all_ || wanted_pids_.count(svc.pmt_pid) != 0 || wanted_pids_.count(svc.audio_pid) != 0 ||
+           (svc.latm_pid && wanted_pids_.count(svc.latm_pid) != 0);
 }
 
 // a transcoder for a DAB+ service: its output goes to the muxer
@@ -134,6 +137,7 @@ void DabStreamProcessor::noteAacParams(uint8_t subchannel_id, const DabPlusParam
 void DabStreamProcessor::addService(const TsService& service) {
     TsService svc = service;
     svc.latm = aac_output_ == 1 && svc.dabplus;
+    if (!latm_copy_ || !svc.dabplus) svc.latm_pid = 0;
     services_.push_back(svc);
     subch_to_sid_[svc.subchannel_id] = svc.sid;
     muxer_.addService(svc);
@@ -256,6 +260,7 @@ bool DabStreamProcessor::getServiceStats(uint8_t subchannel_id, ServiceStats& st
     st.dabplus = svc->dabplus;
     st.started = isStarted(subchannel_id);
     st.output = !svc->dabplus ? 0 : aac_output_ == 1 ? 2 : aac_output_ == 2 ? 3 : 1;
+    if (svc->dabplus && svc->latm_pid) st.output = aac_output_ == 2 ? 4 : 5;
     if (auto it = dabplus_decoders_.find(subchannel_id); it != dabplus_decoders_.end()) {
         const DabPlusDecoder& d = *it->second;
         st.frames = d.getFrameCount();
@@ -328,6 +333,17 @@ void DabStreamProcessor::startService(uint8_t subchannel_id) {
 
                 muxer_.feedAudioFrame(it->second, data, len, pts);
             });
+
+            // the AUs as they came, in LATM, on the second audio PID of the
+            // service: always, wanted or not (no transcoding to save there)
+            if (svc->latm_pid) {
+                decoder->setLatmCallback([this, subchannel_id, dec](const uint8_t* data, size_t len,
+                                                                    int64_t au_slot) {
+                    auto it = subch_to_sid_.find(subchannel_id);
+                    if (it == subch_to_sid_.end()) return;
+                    muxer_.feedLatmFrame(it->second, data, len, 90000 + au_slot * dec->getRealAuDuration90k());
+                });
+            }
 
             decoder->setDLSCallback([this, subchannel_id](const std::string& text) {
                 onLabel(subchannel_id, text);

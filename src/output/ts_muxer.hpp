@@ -110,6 +110,16 @@ public:
     void feedAudioFrame(uint16_t sid, const uint8_t* data, size_t len, int64_t pts);
 
     /**
+     * @brief Feed a DAB+ AU as it came, in a LATM frame, for the second audio
+     *        stream of a service (its latm_pid; nothing without one)
+     * @param sid  Service ID
+     * @param data The LATM frame (LOAS)
+     * @param len  Its length in bytes
+     * @param pts  Presentation timestamp in 90kHz units, on the time line of its audio
+     */
+    void feedLatmFrame(uint16_t sid, const uint8_t* data, size_t len, int64_t pts);
+
+    /**
      * @brief Drop the frames of a service that wait for their PES (its audio
      *        stops: what comes when it starts again is of another time)
      */
@@ -345,6 +355,18 @@ private:
     static constexpr size_t PES_TARGET_SIZE = 1400;  // Target ~1400 bytes per PES (FFmpeg uses ~1355)
 
     void flushAudioBuffer(uint16_t sid);
+
+    // The second audio stream of a service (the AUs in LATM): its PES carry no PCR
+    std::map<uint16_t, AudioBuffer> latm_buffers_;
+    std::map<uint16_t, int64_t> latm_step_;
+    void flushLatmBuffer(uint16_t sid);
+
+    // A frame into the buffer of a stream (step: the time from one frame to
+    // the next, as seen so far): what is there goes out first (flush) when
+    // the frame does not follow it, and the buffer with the frame when it is
+    // long enough
+    void bufferFrame(AudioBuffer& buf, int64_t& step, const uint8_t* data, size_t len, int64_t pts,
+                     const std::function<void()>& flush);
 
     // Time-based PSI output (PAT/PMT every 230ms, SDT every ~667ms)
     int64_t last_psi_pts_{-1};  // Last PTS when PSI was output (-1 = not yet)

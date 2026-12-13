@@ -48,6 +48,7 @@ struct TsService {
     uint16_t pmt_pid;       ///< PID for this service's PMT
     uint16_t audio_pid;     ///< PID for audio elementary stream
     uint16_t rds_pid{0};    ///< PID for its dynamic label as RDS RadioText (UECP), 0 = none
+    uint16_t latm_pid{0};   ///< PID for its DAB+ AUs as they came, in LATM, next to the audio (0 = none)
     std::string name;       ///< Service name (SDT service_name descriptor)
     std::string provider;   ///< Provider name (SDT service_provider descriptor)
     bool dabplus;           ///< true=DAB+ (AAC-LC), false=DAB (MPEG Layer II)
@@ -69,7 +70,8 @@ std::vector<uint8_t> buildPatSection(uint16_t tsid, uint8_t version, const std::
 
 /// The PMT of a service, in its pmt_version: its audio (which carries the
 /// PCR; with the language of the service and, for AAC, its profile, when
-/// they are known) and, with an rds_pid, its RadioText
+/// they are known), with a latm_pid the AUs as they came in LATM (with the
+/// same language), and with an rds_pid its RadioText
 std::vector<uint8_t> buildPmtSection(const TsService& service);
 
 /// The SDT (actual), in as many sections of at most 1024 bytes as the

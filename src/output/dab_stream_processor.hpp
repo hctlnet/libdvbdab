@@ -52,9 +52,10 @@ public:
     // Start all configured services
     void startAllServices();
 
-    // What becomes of DAB+ audio (DVBDAB_AAC_ADTS 0, _LATM 1, _TRANSCODE 2 of
-    // dvbdab_c.h; transcoding only if built with it, else ADTS); before the
-    // services are added
+    // What becomes of DAB+ audio (DVBDAB_AAC_ADTS 0, _LATM 1, _TRANSCODE 2,
+    // _LC_AND_LATM 3 of dvbdab_c.h; transcoding only if built with it, else
+    // ADTS); before the services are added. With 3 a DAB+ service has its
+    // AUs as they came in LATM on its latm_pid too
     void setAacOutput(int mode);
 
     // The output PIDs the user takes (count < 0: all, the default). With
@@ -99,7 +100,8 @@ public:
         bool dabplus{false};
         bool started{false};
         bool transcoding{false};      ///< its transcoder runs
-        int output{0};                ///< 0 MP2, 1 AAC in ADTS, 2 AAC in LATM, 3 AAC-LC transcoded
+        int output{0};                ///< 0 MP2, 1 AAC in ADTS, 2 AAC in LATM, 3 AAC-LC transcoded,
+                                      ///< 4 AAC-LC transcoded and AAC in LATM, 5 ADTS and LATM
         uint64_t frames{0};           ///< frames of its subchannel that came
         uint64_t audio_units{0};      ///< DAB+ AUs or MP2 frames taken out of them
         uint64_t audio_units_lost{0}; ///< DAB+: AUs of lost frames and of superframes without their header
@@ -190,6 +192,7 @@ private:
     // Frame numbers from the FCT of the ETI frames (24 ms each), the last
     // frame number each MP2 subchannel got
     int aac_output_{0};
+    bool latm_copy_{false};   // the AUs of DAB+ also in LATM, on the latm_pid of a service
     std::map<uint8_t, std::unique_ptr<AacTranscoder>> transcoders_;
     std::map<uint8_t, std::string> last_dls_, last_dlplus_;  // per subchannel, for the log
     bool wanted_all_{true};

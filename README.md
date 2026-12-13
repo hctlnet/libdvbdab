@@ -41,6 +41,14 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     whose PMT or audio PID is wanted are transcoded
     (`dvbdab_streamer_set_wanted_pids()`; all until it is called).
     `dvbdab_aac_transcode()` says whether the library was built with it.
+  - `DVBDAB_AAC_LC_AND_LATM` (2.11 on): the audio as with
+    `DVBDAB_AAC_TRANSCODE`, and the AUs as they came, as with
+    `DVBDAB_AAC_LATM`, in a second audio stream of the service (PID 0x1200 +
+    subchannel ID, PES stream 0xC1, no PCR), after the first one in the PMT
+    and with the same language. A player that takes the first audio stream
+    plays AAC-LC; a host that decodes DAB+ itself (into a lossless format
+    for its clients, say) takes the AUs without the loss of the transcoding.
+    The second stream goes out for every DAB+ service, wanted or not.
 
 - **Multiple Input Formats**
   | Format | Description | Source |
@@ -359,6 +367,7 @@ asked at compile time:
 | `DVBDAB_HAVE_STATS` | 2.5.0 | `dvbdab_streamer_get_stats()`, `dvbdab_streamer_get_service_stats()` |
 | `DVBDAB_HAVE_SERVICE_INFO` | 2.5.0 | language and programme type of a service, country and LTO of the ensemble, `dvbdab_streamer_get_time()` |
 | `DVBDAB_HAVE_LOGOS` | 2.6.0 | `dvbdab_streamer_set_logo_callback()` |
+| `DVBDAB_HAVE_AAC_LC_AND_LATM` | 2.11.0 | `DVBDAB_AAC_LC_AND_LATM`, `DVBDAB_OUT_AAC_LC_AND_LATM`, `DVBDAB_OUT_ADTS_AND_LATM` |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 

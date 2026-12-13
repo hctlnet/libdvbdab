@@ -357,6 +357,7 @@ static void add_missing_services(dvbdab_streamer* s, const DABEnsemble& ensemble
         cs.pmt_pid = 0x0100 + svc.subchannel_id;
         cs.audio_pid = 0x1000 + svc.subchannel_id;
         cs.rds_pid = 0x1100 + svc.subchannel_id;
+        cs.latm_pid = 0x1200 + svc.subchannel_id;   // (used with DVBDAB_AAC_LC_AND_LATM only)
         cs.name = svc.label;
         cs.provider = ensemble.label;
         cs.dabplus = svc.dabplus;

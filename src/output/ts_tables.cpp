@@ -149,6 +149,25 @@ std::vector<uint8_t> buildPmtSection(const TsService& service) {
     section.push_back(static_cast<uint8_t>(es_info.size()));
     section.insert(section.end(), es_info.begin(), es_info.end());
 
+    // the same audio as it came, in LATM (its configuration is in each frame):
+    // after the audio, so that a receiver that takes the first audio stream
+    // takes that one
+    if (service.dabplus && service.latm_pid) {
+        section.push_back(STREAM_TYPE_AAC_LATM);
+        section.push_back(0xE0 | ((service.latm_pid >> 8) & 0x1F));
+        section.push_back(service.latm_pid & 0xFF);
+        section.push_back(0xF0);
+        if (service.language.size() == 3) {
+            section.push_back(0x06);
+            section.push_back(0x0A);
+            section.push_back(0x04);
+            for (char c : service.language) section.push_back(static_cast<uint8_t>(c));
+            section.push_back(0x00);
+        } else {
+            section.push_back(0x00);
+        }
+    }
+
     // its dynamic label as RDS: stream type 0x89 with an ancillary_data_descriptor
     // (EN 300 468: tag 0x6B, ancillary_data_identifier bit 6 = RDS via UECP coding)
     if (service.rds_pid) {
