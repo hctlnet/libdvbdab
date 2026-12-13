@@ -16,6 +16,11 @@ constexpr uint8_t MEC_MANUFACTURER = 0x2D;  // manufacturer's specific command
 constexpr uint8_t MEC_ODA_CONF = 0x40;  // ODA configuration and short message command
 constexpr uint8_t MEC_ODA_DATA = 0x46;  // ODA data
 constexpr uint16_t RT_PLUS_AID = 0x4BD7;  // the application identification of RT+
+constexpr uint8_t MEC_DAB_LABEL = 0xAA;   // DAB dynamic label message
+constexpr uint8_t MEC_DAB_COMMAND = 0x48; // DAB dynamic label command
+constexpr uint8_t MEC_RFT_ASSIGN = 0x51;  // ODA-AID channel assignment for group type C (alternative 2)
+constexpr uint8_t MEC_RFT_FILE = 0x55;    // RFT file data transfer (alternative 2)
+constexpr uint8_t MEC_ODA_GROUP_C = 0x56; // ODA data group for the upper data-streams
 
 } // namespace
 
@@ -130,6 +135,37 @@ std::vector<uint8_t> uecpLabelFrame(const std::string& utf8) {
     return uecpFrame(msg);
 }
 
+std::vector<uint8_t> uecpDabLabelFrame(const std::string& utf8) {
+    uint8_t charset = 0;
+    std::string text = utf8ToDabLabel(utf8, UECP_DAB_LABEL_MAX, charset);
+    // no text: the dynamic label command that removes the label (ETSI EN 300 401: command 1)
+    if (text.empty()) return uecpFrame({MEC_DAB_COMMAND, 0x01, 0x01});
+    // message element: MEC, message element length, the character set (high
+    // nibble; the low one reserved), the text
+    std::vector<uint8_t> msg = {MEC_DAB_LABEL, static_cast<uint8_t>(1 + text.size()),
+                                static_cast<uint8_t>(charset << 4)};
+    msg.insert(msg.end(), text.begin(), text.end());
+    return uecpFrame(msg);
+}
+
+std::vector<uint8_t> uecpDlPlusFrame(const std::vector<std::array<uint8_t, 3>>& tags, bool item_toggle,
+                                     bool item_running) {
+    size_t n = tags.size() < 4 ? tags.size() : 4;
+    if (n == 0) return {};
+    // message element: MEC, message element length, the command (2: DL Plus;
+    // above it the temporary flag and three reserved bits: 0), then the DL
+    // Plus tags command: its identifier (0) with item toggle, item running and
+    // the number of tags - 1, and the tags
+    std::vector<uint8_t> msg = {MEC_DAB_COMMAND, static_cast<uint8_t>(2 + 3 * n), 0x02,
+                                static_cast<uint8_t>((item_toggle ? 0x08 : 0) | (item_running ? 0x04 : 0) | (n - 1))};
+    for (size_t i = 0; i < n; i++) {
+        msg.push_back(tags[i][0] & 0x7F);
+        msg.push_back(tags[i][1] & 0x7F);
+        msg.push_back(tags[i][2] & 0x7F);
+    }
+    return uecpFrame(msg);
+}
+
 std::vector<std::vector<uint8_t>> uecpSlideFrames(uint8_t slide, const uint8_t* data, size_t len) {
     std::vector<std::vector<uint8_t>> frames;
     if (!data || len == 0 || len > UECP_SLIDE_MAX) return frames;
@@ -146,6 +182,62 @@ std::vector<std::vector<uint8_t>> uecpSlideFrames(uint8_t slide, const uint8_t* 
         frames.push_back(uecpFrame(msg));
     }
     return frames;
+}
+
+std::vector<std::vector<uint8_t>> uecpRftFileFrames(uint16_t aid, uint8_t file_id, uint8_t version,
+                                                    const uint8_t* data, size_t len) {
+    std::vector<std::vector<uint8_t>> frames;
+    if (!data || len == 0 || len > UECP_RFT_MAX) return frames;
+    size_t total = (len + UECP_RFT_FRAME - 1) / UECP_RFT_FRAME;
+    for (size_t f = 0; f < total; f++) {
+        size_t from = f * UECP_RFT_FRAME;
+        size_t n = len - from < UECP_RFT_FRAME ? len - from : UECP_RFT_FRAME;
+        size_t number = f + 1;
+        // message element: MEC, message element length, the AID, repeat style
+        // (0: default) and the file ID, repeat count (0) with the version and
+        // the number of frames (10 bits), the CRC flag with the number of this
+        // frame (10 bits), then the bytes
+        std::vector<uint8_t> msg = {MEC_RFT_FILE,
+                                    static_cast<uint8_t>(7 + n),
+                                    static_cast<uint8_t>(aid >> 8),
+                                    static_cast<uint8_t>(aid),
+                                    static_cast<uint8_t>(file_id & 0x3F),
+                                    static_cast<uint8_t>((version & 0x07) << 2 | (total >> 8 & 0x03)),
+                                    static_cast<uint8_t>(total),
+                                    static_cast<uint8_t>(0x80 | (number >> 8 & 0x03)),
+                                    static_cast<uint8_t>(number)};
+        msg.insert(msg.end(), data + from, data + from + n);
+        frames.push_back(uecpFrame(msg));
+    }
+    return frames;
+}
+
+std::vector<uint8_t> uecpRftAssignFrame(uint16_t aid, uint8_t pipe) {
+    // message element: MEC, message element length, the spacing of the
+    // assignment groups (5 x 5 groups), the CRC mode (7: chosen by the encoder)
+    // with the pipe, the configuration (bit 6: RFT assignment; 10: cyclic), the AID
+    std::vector<uint8_t> msg = {MEC_RFT_ASSIGN, 0x05, 0x05,
+                                static_cast<uint8_t>(0x70 | (pipe & 0x0F)),
+                                0x42,
+                                static_cast<uint8_t>(aid >> 8),
+                                static_cast<uint8_t>(aid)};
+    return uecpFrame(msg);
+}
+
+std::vector<uint8_t> uecpSlideshowDirectoryFrame(uint8_t slide, uint8_t image_version, bool toggle) {
+    // the bits of the group (Figure F.4): block A a7..a0 = M (0: directory
+    // trigger), T, 2 bits RFU, I (1: an image), version of the image; block B
+    // = P, version, C, version, U, version (no texts) and the slide (4 bits)
+    uint8_t a = static_cast<uint8_t>((toggle ? 0x40 : 0x00) | 0x08 | (image_version & 0x07));
+    uint8_t b_lsb = static_cast<uint8_t>(slide & 0x0F);
+    // message element (no length: it has always the same): MEC, the AID, the
+    // configuration (0: once, normal mode, normal priority), the LSB of block
+    // A, blocks B, C and D (C and D: no next slides)
+    std::vector<uint8_t> msg = {MEC_ODA_GROUP_C,
+                                static_cast<uint8_t>(RDS2_AID_SLIDESHOW >> 8),
+                                static_cast<uint8_t>(RDS2_AID_SLIDESHOW & 0xFF),
+                                0x00, a, 0x00, b_lsb, 0x00, 0x00, 0x00, 0x00};
+    return uecpFrame(msg);
 }
 
 std::vector<RtPlusTag> rtPlusTags(const RdsText& mapped,

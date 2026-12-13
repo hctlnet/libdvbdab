@@ -2,6 +2,7 @@
 #include "rds_uecp.hpp"
 #include "../dab_tables.hpp"
 #include <algorithm>
+#include <iterator>
 
 namespace dvbdab {
 
@@ -117,15 +118,18 @@ void TsMuxer::setRadioText(uint16_t sid, const std::string& text) {
     bool same = parts.size() == rt.parts.size() && !rt.frame.empty();
     for (size_t i = 0; same && i < parts.size(); i++) same = parts[i].text == rt.parts[i].text;
     std::vector<uint8_t> label = uecpLabelFrame(text);
+    std::vector<uint8_t> dab = uecpDabLabelFrame(text);
     if (same) {
         if (label != rt.label_frame) {   // (the same in the RDS character set, not as it is)
             rt.label_frame = std::move(label);
+            rt.dab_frames = std::move(dab);   // (its tags were about the other text)
             rt.sent_pts = -1;
         }
         return;
     }
     rt.parts = std::move(parts);
     rt.label_frame = std::move(label);
+    rt.dab_frames = std::move(dab);
     rt.tags.clear();  // the tags were about the old text
     rt.part_pts = -1;
     if (rt.parts.empty()) {
@@ -154,8 +158,13 @@ void TsMuxer::setRadioTextPlus(uint16_t sid, const std::string& text, const std:
     rt.item_toggle = item_toggle;
     rt.item_running = item_running;
     std::vector<uint8_t> frame = uecpRtPlusFrame(rtPlusTags(rt.parts[rt.part], tags), item_toggle, item_running);
-    if (frame == rt.plus_frame) return;
+    // the label again, and the tags as they are behind it
+    std::vector<uint8_t> dab = uecpDabLabelFrame(text);
+    std::vector<uint8_t> command = uecpDlPlusFrame(tags, item_toggle, item_running);
+    dab.insert(dab.end(), command.begin(), command.end());
+    if (frame == rt.plus_frame && dab == rt.dab_frames) return;
     rt.plus_frame = std::move(frame);
+    rt.dab_frames = std::move(dab);
     rt.sent_pts = -1;
 }
 
@@ -166,31 +175,55 @@ void TsMuxer::setSlide(uint16_t sid, const uint8_t* data, size_t len) {
     if (!s.frames.empty() && s.hash == hash) return;   // the slide that is on, again
     uint8_t id = static_cast<uint8_t>(s.id + 1);
     std::vector<std::vector<uint8_t>> frames = uecpSlideFrames(id, data, len);
-    if (frames.empty()) return;   // none, or too large: the one that is on stays
+    // in the RDS2 slideshow the next slide, its image of the next version
+    uint8_t slide = static_cast<uint8_t>((s.rds2_slide + 1) % 16);
+    uint8_t version = (s.rds2_used >> slide & 1) ? static_cast<uint8_t>((s.rds2_version[slide] + 1) % 8) : 0;
+    std::vector<std::vector<uint8_t>> file =
+        uecpRftFileFrames(RDS2_AID_SLIDESHOW, static_cast<uint8_t>(4 * slide), version, data, len);
+    if (frames.empty() || file.empty()) return;   // none, or too large: the one that is on stays
     s.id = id;
     s.hash = hash;
     s.frames = std::move(frames);
+    s.frames.insert(s.frames.end(), std::make_move_iterator(file.begin()), std::make_move_iterator(file.end()));
     s.next = 0;
     s.sent_pts = -1;
+    s.rds2_slide = slide;
+    s.rds2_used = static_cast<uint16_t>(s.rds2_used | 1u << slide);
+    s.rds2_version[slide] = version;
+    s.rds2_toggle = !s.rds2_toggle;
+    s.rds2_pending = uecpRftAssignFrame(RDS2_AID_SLIDESHOW, 0);
+    std::vector<uint8_t> directory = uecpSlideshowDirectoryFrame(slide, version, s.rds2_toggle);
+    s.rds2_pending.insert(s.rds2_pending.end(), directory.begin(), directory.end());
 }
 
 void TsMuxer::outputSlides(int64_t pts) {
     for (auto& [sid, s] : slides_) {
-        if (s.next >= s.frames.size()) {
-            if (s.frames.empty() || pts - s.sent_pts < SLIDE_REPEAT_PTS) continue;
-            s.next = 0;   // again, for receivers that were not there
-        }
         auto it = sid_to_index_.find(sid);
         if (it == sid_to_index_.end() || !services_[it->second].rds_pid) continue;
-        // a few frames per tick: a slide of 12 kB is out within a quarter of a second
+        if (s.next >= s.frames.size() && !s.frames.empty() && pts - s.sent_pts >= SLIDE_REPEAT_PTS)
+            s.next = 0;   // again, for receivers that were not there
+        // a few frames per tick: a slide of 12 kB is out within half a second
         std::vector<uint8_t> pes;
         for (size_t n = 0; n < SLIDE_FRAMES_PER_PES && s.next < s.frames.size(); n++, s.next++) {
             pes.insert(pes.end(), s.frames[s.next].begin(), s.frames[s.next].end());
         }
+        if (!pes.empty() && s.next >= s.frames.size()) {
+            s.sent_pts = pts;
+            if (!s.rds2_pending.empty()) {   // the file of the new slide is out: it is on now
+                s.rds2_directory = std::move(s.rds2_pending);
+                s.rds2_pending.clear();
+                s.rds2_directory_pts = -1;
+            }
+        }
+        if (!s.rds2_directory.empty() &&
+            (s.rds2_directory_pts < 0 || pts - s.rds2_directory_pts >= SLIDESHOW_DIRECTORY_PTS)) {
+            pes.insert(pes.end(), s.rds2_directory.begin(), s.rds2_directory.end());
+            s.rds2_directory_pts = pts;
+        }
+        if (pes.empty()) continue;
         auto own = last_audio_pts_.find(sid);
         outputPes(services_[it->second].rds_pid, pes.data(), pes.size(),
                   own != last_audio_pts_.end() ? own->second : pts, false, 0, 0xBD);
-        if (s.next >= s.frames.size()) s.sent_pts = pts;
     }
 }
 
@@ -215,6 +248,7 @@ void TsMuxer::outputRadioTexts(int64_t pts) {
         std::vector<uint8_t> frames = rt.frame;
         frames.insert(frames.end(), rt.plus_frame.begin(), rt.plus_frame.end());
         frames.insert(frames.end(), rt.label_frame.begin(), rt.label_frame.end());
+        frames.insert(frames.end(), rt.dab_frames.begin(), rt.dab_frames.end());
         outputPes(services_[it->second].rds_pid, frames.data(), frames.size(),
                   own != last_audio_pts_.end() ? own->second : pts, false, 0, 0xBD);
         rt.sent_pts = pts;
