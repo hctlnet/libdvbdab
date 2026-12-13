@@ -72,6 +72,10 @@ public:
     // them it is a lost frame. The frame counter (FCT) of the ETI header
     // tells lost frames too: the audio keeps its time line, gaps stay gaps.
     void feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids);
+    // and damaged_scids: their data came with errors (the CRC of the ETI frame
+    // did not match): a DAB+ decoder corrects it with the RS code of its
+    // superframes, for the others it is lost
+    void feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids, uint64_t damaged_scids);
 
     // Flush any buffered early schedules to muxer
     void flushEarlySchedules();
@@ -111,6 +115,9 @@ public:
         uint64_t silent_units{0};     ///< AUs the transcoder put out as silence
         uint64_t labels{0};           ///< dynamic labels that came whole
         uint64_t pad_crc_errors{0};   ///< PAD data groups dropped by their CRC
+        uint64_t rs_corrected{0};     ///< DAB+: bytes the RS code of the superframes corrected
+        uint64_t rs_failed{0};        ///< DAB+: RS code words with more errors than it corrects
+        uint64_t headers_repaired{0}; ///< DAB+: superframe headers the RS code made right
     };
     /// false when no service has this subchannel
     bool getServiceStats(uint8_t subchannel_id, ServiceStats& stats) const;

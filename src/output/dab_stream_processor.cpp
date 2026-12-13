@@ -270,6 +270,9 @@ bool DabStreamProcessor::getServiceStats(uint8_t subchannel_id, ServiceStats& st
         st.sync_losses = d.getSyncLosses();
         st.labels = d.getLabelCount();
         st.pad_crc_errors = d.getPadCrcErrors();
+        st.rs_corrected = d.getRsCorrected();
+        st.rs_failed = d.getRsFailed();
+        st.headers_repaired = d.getHeadersRepaired();
     }
     if (auto it = mp2_decoders_.find(subchannel_id); it != mp2_decoders_.end()) {
         const DabMp2Decoder& d = *it->second;
@@ -545,6 +548,11 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len) {
 }
 
 void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids) {
+    feedEtiFrame(eti_ni, len, invalid_scids, 0);
+}
+
+void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids,
+                                      uint64_t damaged_scids) {
     if (len < 12) return;
 
     // FCT (0..249): the frame number, a gap is a lost frame. The same FCT
@@ -592,13 +600,21 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
             continue;
         }
 
+        bool damaged = (damaged_scids >> scid) & 1;
         if (muxer_configured_) {
             auto dec_it = dabplus_decoders_.find(scid);
             if (dec_it != dabplus_decoders_.end()) {
-                dec_it->second->feedFrame(eti_ni + stream_offset, stream_size, frame_no_);
+                dec_it->second->feedFrame(eti_ni + stream_offset, stream_size, frame_no_, damaged);
                 stream_offset += stream_size;
                 continue;
             }
+        }
+        // Damaged data, for all but DAB+: as lost
+        if (damaged) {
+            stream_offset += stream_size;
+            continue;
+        }
+        if (muxer_configured_) {
             auto mp2_it = mp2_decoders_.find(scid);
             if (mp2_it != mp2_decoders_.end()) {
                 // Lost frames: what is buffered of an MPEG frame goes; the

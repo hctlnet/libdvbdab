@@ -232,6 +232,9 @@ typedef enum {
 #define DVBDAB_HAVE_SERVICE_INFO 1
 /* dvbdab_streamer_get_stats(), dvbdab_streamer_get_service_stats() (2.5.0 on) */
 #define DVBDAB_HAVE_STATS 1
+/* the DAB+ superframes are corrected with their Reed-Solomon code (ETSI TS
+ * 102 563 clause 6); the service statistics count it (2.12.0 on) */
+#define DVBDAB_HAVE_RS 1
 /* dvbdab_streamer_set_logo_callback(): the logos of the services from the
  * programme guide of the ensemble (2.6.0 on) */
 #define DVBDAB_HAVE_LOGOS 1
@@ -420,6 +423,11 @@ typedef struct {
     int started;                 /* 1 if the service is started */
     int transcoding;             /* 1 while its transcoder runs (DVBDAB_AAC_TRANSCODE
                                     and its PIDs are wanted) */
+    /* DVBDAB_HAVE_RS (2.12.0 on): the Reed-Solomon code of the DAB+ superframes
+     * (a caller built before passes a smaller size and gets none of these) */
+    uint64_t rs_corrected;       /* DAB+: bytes it corrected */
+    uint64_t rs_failed;          /* DAB+: code words with more errors than it corrects */
+    uint64_t headers_repaired;   /* DAB+: superframe headers it made right */
 } dvbdab_service_stats_t;
 
 /**

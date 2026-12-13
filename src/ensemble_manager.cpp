@@ -62,6 +62,9 @@ DABStreamParser& EnsembleManager::getParser(const StreamKey& key) {
         if (eti_ex_callback_) {
             eti_ex_callback_(key, data, len, dflc, invalid_scids);
         }
+        if (eti_checked_callback_) {
+            eti_checked_callback_(key, data, len, dflc, invalid_scids, 0);
+        }
     });
 
     auto& ref = *parser;
@@ -228,7 +231,8 @@ int EnsembleManager::processEtiFrame(uint16_t pid, const uint8_t* eti_ni, size_t
     // out of step. Its CRCs say so. With a wrong header nothing in it can
     // be trusted: dropped. With a right header and wrong data its
     // subchannels count as lost in this frame (the decoders keep their time
-    // line), and its FIC is not read.
+    // line), and its FIC is not read - but for the checked callback they are
+    // damaged: DAB+ corrects them with the RS code of its superframes.
     int check = checkEtiFrame(eti_ni, len);
     eti_checked_++;
     if (check == 1) {
@@ -239,6 +243,9 @@ int EnsembleManager::processEtiFrame(uint16_t pid, const uint8_t* eti_ni, size_t
         eti_bad_data_++;
         if (eti_ex_callback_ && basic_ready_flags_[key]) {
             eti_ex_callback_(key, eti_ni, len, 0, ~uint64_t(0));
+        }
+        if (eti_checked_callback_ && basic_ready_flags_[key]) {
+            eti_checked_callback_(key, eti_ni, len, 0, 0, ~uint64_t(0));
         }
         return check;
     }
@@ -272,6 +279,9 @@ int EnsembleManager::processEtiFrame(uint16_t pid, const uint8_t* eti_ni, size_t
     }
     if (eti_ex_callback_) {
         eti_ex_callback_(key, eti_ni, len, 0, 0);
+    }
+    if (eti_checked_callback_) {
+        eti_checked_callback_(key, eti_ni, len, 0, 0, 0);
     }
 
     // Check for complete

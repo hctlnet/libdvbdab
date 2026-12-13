@@ -77,6 +77,16 @@ using EtiFrameExCallback = std::function<void(const StreamKey& stream,
                                                const uint8_t* frame, size_t len,
                                                uint16_t dflc, uint64_t invalid_scids)>;
 
+// The same, and damaged_scids: the subchannels whose data came but may be
+// wrong - the CRC over the data of an ETI frame from ETI-NA or TS NI did not
+// match (its header did). A DAB+ subchannel corrects such data with the
+// Reed-Solomon code of its superframe, and the CRC of each AU drops what is
+// left; for others it is as lost.
+using EtiFrameCheckedCallback = std::function<void(const StreamKey& stream,
+                                                    const uint8_t* frame, size_t len,
+                                                    uint16_t dflc, uint64_t invalid_scids,
+                                                    uint64_t damaged_scids)>;
+
 // Subchannel data callback (raw MSC data for a service)
 using SubchannelCallback = std::function<void(const StreamKey& stream,
                                                uint8_t subchannel_id,

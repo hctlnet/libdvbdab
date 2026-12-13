@@ -51,6 +51,9 @@ public:
 
     // Set callback for ETI frames, also those from EDI packets with lost
     // fragments (see EtiFrameExCallback; optional)
+    void setEtiCheckedCallback(EtiFrameCheckedCallback callback) {
+        eti_checked_callback_ = std::move(callback);
+    }
     void setEtiExCallback(EtiFrameExCallback callback) {
         eti_ex_callback_ = std::move(callback);
     }
@@ -134,6 +137,7 @@ private:
                       bool report_now);
     EtiFrameCallback eti_callback_;
     EtiFrameExCallback eti_ex_callback_;
+    EtiFrameCheckedCallback eti_checked_callback_;
 
 
     // ETI-NA parsers (keyed by PID) - for direct ETI-NI frame processing

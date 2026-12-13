@@ -4,6 +4,9 @@
 
 #include "../src/output/dabplus_decoder.hpp"
 #include "../src/utils/crc_utils.hpp"
+#include "../src/utils/rs_dabplus.hpp"
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -41,6 +44,36 @@ static std::vector<uint8_t> superframe(uint8_t fill, size_t fs = 72) {
     sf[1] = crc & 0xFF;
     return sf;
 }
+
+// the RS parity of a superframe (ETSI TS 102 563 clause 6): code word i is the
+// bytes i + j * s, j < 110 data, 110 .. 119 parity
+static void with_parity(std::vector<uint8_t>& sf, size_t fs = 72) {
+    const size_t s = fs / 24;
+    for (size_t i = 0; i < s; i++) {
+        uint8_t data[110], par[10];
+        for (size_t j = 0; j < 110; j++) data[j] = sf[i + j * s];
+        rsDabPlusEncode(data, par);
+        for (size_t j = 0; j < 10; j++) sf[i + (110 + j) * s] = par[j];
+    }
+}
+
+// feeds superframes 0..count-1 (the bytes of superframe `bad` changed at
+// `at`, its frames `damaged` or not) and counts what comes out
+struct Run {
+    size_t aus = 0;
+    DabPlusDecoder d{24};
+    Run() { d.setTimedCallback([this](const uint8_t*, size_t, int64_t) { aus++; }); }
+    void feed(int count, int bad, const std::vector<size_t>& at, bool damaged) {
+        int64_t fn = 0;
+        for (int sfn = 0; sfn < count; sfn++) {
+            auto sf = superframe(static_cast<uint8_t>(sfn + 1));
+            with_parity(sf);
+            if (sfn == bad)
+                for (size_t a : at) sf[a] ^= 0x5A;
+            for (int f = 0; f < 5; f++, fn++) d.feedFrame(sf.data() + f * 72, 72, fn, damaged && sfn == bad);
+        }
+    }
+};
 
 int main() {
     {
@@ -131,6 +164,57 @@ int main() {
         check(adts && latm_out == ref_out && latm_slots == ref_slots && slots == latm_slots &&
                   !latm_out.empty() && latm_out[0][0] == 0x56 && (latm_out[0][1] & 0xE0) == 0xE0,
               "with a LATM callback each AU comes in ADTS and once more as the LATM frame a LATM decoder makes");
+    }
+
+    {
+        // the code: up to 5 wrong bytes in a code word corrected, 6 refused
+        std::srand(7);
+        int right = 0, refused = 0, wrong = 0;
+        for (int round = 0; round < 3500; round++) {
+            uint8_t cw[120], orig[120];
+            for (int i = 0; i < 110; i++) cw[i] = static_cast<uint8_t>(std::rand());
+            rsDabPlusEncode(cw, cw + 110);
+            std::memcpy(orig, cw, sizeof(cw));
+            int n = round % 7;
+            bool used[120] = {false};
+            for (int e = 0; e < n; e++) {
+                int p;
+                do p = std::rand() % 120; while (used[p]);
+                used[p] = true;
+                cw[p] ^= static_cast<uint8_t>(1 + std::rand() % 255);
+            }
+            int r = rsDabPlusDecode(cw);
+            if (n <= 5 && r == n && !std::memcmp(cw, orig, sizeof(cw))) right++;
+            else if (n == 6 && r < 0) refused++;
+            else wrong++;
+        }
+        check(right == 3000 && refused == 500 && wrong == 0,
+              "RS(120,110): 0 to 5 wrong bytes in a code word corrected, 6 refused, none wrongly");
+    }
+    {
+        // a frame that came damaged: the RS code of the whole superframe
+        // corrects it; the same errors in a frame that came right are not
+        // looked for, and the CRC of the AUs drops them
+        std::vector<size_t> at = {72 + 10, 72 + 40, 3 * 72 + 5, 3 * 72 + 33, 3 * 72 + 60};
+        Run fixed, plain;
+        fixed.feed(6, 2, at, true);
+        plain.feed(6, 2, at, false);
+        check(fixed.aus == 18 && fixed.d.getCrcErrors() == 0 && fixed.d.getRsCorrected() == 5 && fixed.d.getRsFailed() == 0,
+              "a damaged superframe: its RS code corrects the bytes, all its AUs come out");
+        check(plain.aus < 18 && plain.d.getCrcErrors() > 0 && plain.d.getRsCorrected() == 0,
+              "frames that came right are not corrected: wrong bytes in them are dropped by the AU CRC");
+    }
+    {
+        // the header of a damaged superframe: corrected by the RS code, the
+        // alignment kept; one it cannot correct loses that superframe only
+        Run repaired, beyond;
+        repaired.feed(6, 2, {2, 3}, true);
+        // six wrong bytes in code word 0 (bytes 0, 3, 6 ... of the superframe), the header among them
+        beyond.feed(6, 2, {0, 3, 6, 9, 12, 15}, true);
+        check(repaired.aus == 18 && repaired.d.getHeadersRepaired() == 1 && repaired.d.getSyncLosses() == 0,
+              "a damaged header: the RS code corrects it, the superframe comes out");
+        check(beyond.aus == 15 && beyond.d.getRsFailed() >= 1 && beyond.d.getSyncLosses() == 0,
+              "a damaged header the code cannot correct: that superframe is lost, the alignment stays");
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

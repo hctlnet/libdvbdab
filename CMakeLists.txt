@@ -86,6 +86,7 @@ add_library(dvbdab STATIC
     src/output/ts_tables.cpp
     src/output/dab_stream_processor.cpp
     src/output/aac_transcoder.cpp
+    src/utils/rs_dabplus.cpp
     src/ts_scanner.cpp
     src/dvbdab_c.cpp
     src/etina_pipeline.cpp
@@ -225,6 +226,7 @@ add_executable(test_stream_processor
     src/output/ts_tables.cpp
     src/output/dab_stream_processor.cpp
     src/output/aac_transcoder.cpp
+    src/utils/rs_dabplus.cpp
     src/output/dabplus_decoder.cpp
     src/output/dab_mp2_decoder.cpp
     src/output/pad_decoder.cpp
@@ -283,6 +285,7 @@ add_executable(test_audio_extract
     src/parsers/udp_extractor.cpp
     tools/edi_parser.cpp
     src/output/dabplus_decoder.cpp
+    src/utils/rs_dabplus.cpp
     src/output/pad_decoder.cpp
     src/output/charsets.cpp
     src/output/rds_uecp.cpp
@@ -479,6 +482,7 @@ install(FILES
 
 install(FILES
     src/utils/crc_utils.hpp
+    src/utils/rs_dabplus.hpp
     src/utils/byte_utils.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dvbdab/utils
 )

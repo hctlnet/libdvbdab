@@ -5,8 +5,8 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 ## Features
 
 - **DAB/DAB+ Audio Decoding**
-  - DAB+ (HE-AAC v2) superframe decoding: FireCode sync, AU CRC check (no
-    Reed-Solomon correction)
+  - DAB+ (HE-AAC v2) superframe decoding: FireCode sync, Reed-Solomon
+    correction of superframes with damaged frames (2.12 on), AU CRC check
   - DAB (MPEG-1 Layer II) frame extraction
   - Dynamic labels (DLS) from the PAD of DAB+ and DAB (MPEG Layer II) audio:
     data groups checked by their CRC, a label only when all its segments
@@ -20,6 +20,16 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     envelopes relative to the AU before, the rest waits for the next
     superframe), one without its first frame (the header) is lost.
   - The PTS keep the time line: lost AUs and MP2 frames leave a gap.
+  - Wrong bytes (2.12 on): each DAB+ superframe carries a Reed-Solomon code,
+    RS(120, 110), that corrects up to 5 wrong bytes in each of its code words
+    (ETSI TS 102 563 clause 6). An ETI frame from ETI-NA or TS NI whose data
+    CRC does not match (its header CRC does) no longer counts as lost for the
+    DAB+ subchannels: their data goes on marked as damaged, the RS code of
+    the whole superframe corrects it - a damaged superframe header among it -
+    and the CRC of each AU drops what is left. Frames that came right are not
+    touched. For MP2 and data subchannels such a frame is lost, as before.
+    A TS NI frame with a lost TS packet comes out shortened: the subchannels
+    before the gap are whole and taken, the ones after it fail their AU CRC.
   - EDI without PFT FEC: of an AF packet with lost PF fragments the
     subchannels whose bytes came are still taken (the TAG items of the last
     complete AF packet locate them); the others are marked
@@ -350,8 +360,9 @@ frames missing by their counter, ETI-NA and TS NI frames with a bad CRC, EDI
 frames put together from incomplete packets, TS packets.
 `dvbdab_streamer_get_service_stats()` has the same for one service: frames,
 audio units (DAB+ AUs, MP2 frames), the ones lost or dropped by their CRC,
-what the transcoder could not decode, dynamic labels, and what the service
-is put out as. Both take the size of the caller's structure, so a program
+what the transcoder could not decode, dynamic labels, what the Reed-Solomon
+code of the DAB+ superframes corrected (2.12 on), and what the service is
+put out as. Both take the size of the caller's structure, so a program
 built with an older header keeps working. [examples/streamer.c](examples/streamer.c)
 prints them.
 
@@ -385,6 +396,7 @@ asked at compile time:
 | `DVBDAB_HAVE_SERVICE_INFO` | 2.5.0 | language and programme type of a service, country and LTO of the ensemble, `dvbdab_streamer_get_time()` |
 | `DVBDAB_HAVE_LOGOS` | 2.6.0 | `dvbdab_streamer_set_logo_callback()` |
 | `DVBDAB_HAVE_AAC_LC_AND_LATM` | 2.11.0 | `DVBDAB_AAC_LC_AND_LATM`, `DVBDAB_OUT_AAC_LC_AND_LATM`, `DVBDAB_OUT_ADTS_AND_LATM` |
+| `DVBDAB_HAVE_RS` | 2.12.0 | the RS code of the DAB+ superframes; `rs_corrected`, `rs_failed`, `headers_repaired` of the service statistics |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 

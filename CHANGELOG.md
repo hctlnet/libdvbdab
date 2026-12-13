@@ -5,6 +5,22 @@ tags of the repository.
 
 ## Unreleased
 
+Input
+- The Reed-Solomon code of the DAB+ superframes (RS(120, 110), ETSI TS
+  102 563 clause 6) corrects up to 5 wrong bytes in each code word. An ETI
+  frame from ETI-NA or TS NI with a right header and a wrong data CRC was
+  lost for all its subchannels; DAB+ subchannels now take its data marked as
+  damaged, the RS code corrects it once the superframe is whole (its header
+  too, which keeps the alignment), and the AU CRC drops what is left. MP2 and
+  data subchannels treat such a frame as lost, as before. Measured on 90 s of
+  an ensemble in TS NI: one byte changed in every 211th TS packet lost 29 %
+  of the AUs before, none now; one TS packet in 97 lost 63 % before, 6 % in
+  the first subchannel now (the subchannels before the gap of a shortened
+  frame are whole).
+- The service statistics count it: `rs_corrected`, `rs_failed`,
+  `headers_repaired` (`DVBDAB_HAVE_RS`); `EtiFrameCheckedCallback` of the C++
+  API tells damaged subchannels next to lost ones.
+
 Output
 - Transcoding: after lost AUs, or one that did not decode, the decoder of
   the transcoder starts anew. It decoded on, and SBR and PS, which code
