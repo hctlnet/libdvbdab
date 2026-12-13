@@ -5,6 +5,16 @@ tags of the repository.
 
 ## Unreleased
 
+Output
+- A new DAB+ output, `DVBDAB_AAC_LC_AND_LATM` (`DVBDAB_HAVE_AAC_LC_AND_LATM`):
+  the audio as with `DVBDAB_AAC_TRANSCODE`, and the AUs as they came in LATM
+  in a second audio stream of the service (PID 0x1200 + subchannel ID, after
+  the first one in the PMT, with the same language). A host can pass the
+  DAB+ audio on without loss (decoded once, into FLAC say) while players
+  that take the first audio stream get AAC-LC. Its statistics say
+  `DVBDAB_OUT_AAC_LC_AND_LATM` (or `DVBDAB_OUT_ADTS_AND_LATM` where the
+  library cannot transcode).
+
 Deprecated
 - The manufacturer's commands `dl` 0x01 (the label) and 0x02 (the pieces of
   a slide) in the RDS stream of a service. A later version no longer sends

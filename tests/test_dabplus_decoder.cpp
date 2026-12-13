@@ -107,6 +107,31 @@ int main() {
         }
         check(before == 12 && aus >= before + 18, "after a change of the subchannel size the decoder goes on with the new one");
     }
+    {
+        // the AUs in both forms: ADTS to the timed callback, LATM to the LATM
+        // callback - the same frames, slots and lengths as a decoder in LATM gives
+        DabPlusDecoder both(24), latm(24);
+        std::vector<std::vector<uint8_t>> adts_out, latm_out, ref_out;
+        std::vector<int64_t> slots, latm_slots, ref_slots;
+        both.setTimedCallback([&](const uint8_t* d, size_t n, int64_t s) { adts_out.emplace_back(d, d + n); slots.push_back(s); });
+        both.setLatmCallback([&](const uint8_t* d, size_t n, int64_t s) { latm_out.emplace_back(d, d + n); latm_slots.push_back(s); });
+        latm.setLatm(true);
+        latm.setTimedCallback([&](const uint8_t* d, size_t n, int64_t s) { ref_out.emplace_back(d, d + n); ref_slots.push_back(s); });
+        int64_t fn = 0;
+        for (int s = 0; s < 6; s++) {
+            auto sf = superframe(static_cast<uint8_t>(s + 1));
+            for (int f = 0; f < 5; f++, fn++) {
+                if (s == 3 && f == 1) continue;   // a lost frame: the same AUs go missing in both
+                both.feedFrame(sf.data() + f * 72, 72, fn);
+                latm.feedFrame(sf.data() + f * 72, 72, fn);
+            }
+        }
+        bool adts = !adts_out.empty();
+        for (const auto& a : adts_out) adts = adts && a.size() > 7 && a[0] == 0xFF && (a[1] & 0xF0) == 0xF0;
+        check(adts && latm_out == ref_out && latm_slots == ref_slots && slots == latm_slots &&
+                  !latm_out.empty() && latm_out[0][0] == 0x56 && (latm_out[0][1] & 0xE0) == 0xE0,
+              "with a LATM callback each AU comes in ADTS and once more as the LATM frame a LATM decoder makes");
+    }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;

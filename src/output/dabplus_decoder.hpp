@@ -59,6 +59,11 @@ public:
     // per AU (frameLengthFlag), SBR and PS explicitly
     void setLatm(bool latm) { latm_ = latm; }
 
+    // The same AUs once more, each as a LATM frame (as with setLatm), next
+    // to what the other callbacks get: for an output that has them in both
+    // forms
+    void setLatmCallback(AacTimedFrameCallback cb) { latm_callback_ = std::move(cb); }
+
     // The time of an AU in 90 kHz units (valid after the first superframe):
     // 960 samples (LATM) or the 1024 an ADTS header stands for, at the
     // sampling rate of the AAC core
@@ -153,6 +158,7 @@ private:
     DabPlusParams params_{};
     AacFrameCallback callback_;
     AacTimedFrameCallback timed_callback_;
+    AacTimedFrameCallback latm_callback_;
     bool latm_ = false;
     DLSUpdateCallback dls_callback_;
     DLPlusUpdateCallback dlplus_callback_;
@@ -172,6 +178,7 @@ private:
 
     // Output buffer for ADTS frame
     std::array<uint8_t, 2048> output_buf_;
+    std::array<uint8_t, 2048> latm_buf_;   // the LATM frame for latm_callback_
 };
 
 } // namespace dvbdab

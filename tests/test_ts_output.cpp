@@ -5,6 +5,7 @@
 // dropped from it. Synthetic frames, no capture needed.
 
 #include "../src/output/dab_stream_processor.hpp"
+#include "../src/output/aac_transcoder.hpp"
 #include "../src/dab_tables.hpp"
 #include "../src/utils/crc_utils.hpp"
 #include <algorithm>
@@ -427,6 +428,24 @@ int main() {
                   !has(mp2, {0x7C}) && !has(with, {0x7C}) && dvb_crc32(aac.data(), aac.size()) == 0 &&
                   dvb_crc32(lc.data(), lc.size()) == 0 && ((aac[5] >> 1) & 0x1F) == 3,
               "the PMT has an AAC_descriptor for AAC audio whose profile is known, and only then");
+        {
+            // the AUs as they came in LATM, as a second audio stream after the first
+            TsService two = svc;
+            two.aac_profile = 0x29;
+            two.latm_pid = 0x1203;
+            std::vector<uint8_t> both = buildPmtSection(two);
+            std::vector<uint8_t> one = buildPmtSection(svc);
+            two.dabplus = false;
+            std::vector<uint8_t> no_aac = buildPmtSection(two);
+            auto at = [](const std::vector<uint8_t>& in, std::initializer_list<uint8_t> what) {
+                return std::search(in.begin(), in.end(), what.begin(), what.end()) - in.begin();
+            };
+            check(has(both, {0x11, 0xF2, 0x03, 0xF0, 0x06, 0x0A, 0x04, 'n', 'o', 'r', 0x00}) &&
+                      at(both, {0x0F, 0xF0, 0x00}) < at(both, {0x11, 0xF2, 0x03}) && !has(one, {0x11, 0xF2}) &&
+                      !has(no_aac, {0x11, 0xF2}) && dvb_crc32(both.data(), both.size()) == 0 &&
+                      (((both[1] & 0x0F) << 8) | both[2]) == static_cast<int>(both.size()) - 3,
+                  "with a latm_pid the PMT has the AUs in LATM (with the language) after the audio, and only for DAB+");
+        }
         AacSignalling a_lc = dabPlusAacSignalling(false, false, true), a_lc_ps = dabPlusAacSignalling(false, true, false),
                       a_he = dabPlusAacSignalling(true, false, false), a_he2 = dabPlusAacSignalling(true, false, true),
                       a_v2 = dabPlusAacSignalling(true, true, false);
@@ -556,6 +575,75 @@ int main() {
                       pmts[0x101].size() == 1 && !has(pmts[0x101][0], {0x7C}),
                   k.what);
         }
+    }
+
+    {
+        // DAB+ in both forms (DVBDAB_AAC_LC_AND_LATM): the audio as with
+        // transcoding (ADTS where the library has no transcoder) and the AUs
+        // as they came in LATM on the latm_pid, a second audio stream
+        DabStreamProcessor p;
+        p.setAacOutput(3);
+        Checker c;
+        std::map<uint16_t, std::vector<std::vector<uint8_t>>> pmts;
+        size_t latm_pes = 0, latm_loas = 0, latm_pcr = 0, latm_c1 = 0;
+        p.setOutput([&](const uint8_t* d, size_t len) {
+            c.feed(d, len);
+            for (size_t i = 0; i + 188 <= len; i += 188) {
+                const uint8_t* t = d + i;
+                uint16_t pid = static_cast<uint16_t>(((t[1] & 0x1F) << 8) | t[2]);
+                if (pid >= 0x100 && pid < 0x200 && (t[1] & 0x40)) {
+                    size_t n = 3 + (((t[6] & 0x0F) << 8) | t[7]);
+                    std::vector<uint8_t> sec(t + 5, t + 5 + n);
+                    if (pmts[pid].empty() || pmts[pid].back() != sec) pmts[pid].push_back(sec);
+                }
+                if (pid == 0x1200 && (t[1] & 0x40)) {
+                    size_t pl = (t[3] & 0x20) ? 5u + t[4] : 4u;
+                    if ((t[3] & 0x20) && t[4] >= 7 && (t[5] & 0x10)) latm_pcr++;
+                    latm_pes++;
+                    if (pl + 16 <= 188 && t[pl + 3] == 0xC1) latm_c1++;
+                    if (pl + 16 <= 188 && t[pl + 14] == 0x56 && (t[pl + 15] & 0xE0) == 0xE0) latm_loas++;
+                }
+            }
+        });
+        p.setEnsemble(0x1234, "Test Ensemble", "Test Ensemble");
+        for (int i = 0; i < 2; i++) {
+            TsService sv{};
+            sv.sid = static_cast<uint16_t>(0x1000 + i);
+            sv.pmt_pid = static_cast<uint16_t>(0x100 + i);
+            sv.audio_pid = static_cast<uint16_t>(0x1000 + i);
+            sv.latm_pid = static_cast<uint16_t>(0x1200 + i);
+            sv.name = "Service " + std::to_string(i);
+            sv.dabplus = i == 0;
+            sv.subchannel_id = static_cast<uint8_t>(i);
+            sv.bitrate = i == 0 ? 24 : 64;
+            p.addService(sv);
+        }
+        p.startAllServices();
+        std::vector<uint8_t> mp2(384, 0x11);
+        mp2[0] = 0xFF; mp2[1] = 0xF5; mp2[2] = 0x84; mp2[3] = 0x00; mp2[382] = 0; mp2[383] = 0;
+        for (int i = 0; i < 250; i++) {
+            std::vector<uint8_t> sf = superframe(static_cast<uint8_t>(0x40 + i / 5), 0x70);
+            std::vector<std::vector<uint8_t>> subs;
+            subs.emplace_back(sf.begin() + (i % 5) * 72, sf.begin() + (i % 5) * 72 + 72);
+            subs.emplace_back(mp2.begin() + (i % 2) * 192, mp2.begin() + (i % 2) * 192 + 192);
+            auto f = eti(i, subs);
+            p.feedEtiFrame(f.data(), f.size());
+        }
+        auto has = [](const std::vector<uint8_t>& in, const std::vector<uint8_t>& what) {
+            return std::search(in.begin(), in.end(), what.begin(), what.end()) != in.end();
+        };
+        bool pmt_dabplus = !pmts[0x100].empty() && has(pmts[0x100].back(), {0x11, 0xF2, 0x00});
+        bool pmt_mp2 = !pmts[0x101].empty() && !has(pmts[0x101].back(), {0x11, 0xF2, 0x01});
+        DabStreamProcessor::ServiceStats st0, st1;
+        p.getServiceStats(0, st0);
+        p.getServiceStats(1, st1);
+        check(pmt_dabplus && pmt_mp2 && c.pes[0x1000] > 0 && c.pes[0x1001] > 0 && !c.pes.count(0x1201),
+              "both forms: the PMT of the DAB+ service has its AUs in LATM as a second audio stream, MP2 has none");
+        check(latm_pes > 0 && latm_pes == latm_loas && latm_pes == latm_c1 && latm_pcr == 0 && c.cc_errors == 0 &&
+                  c.pts_back == 0 && c.bad_crc == 0,
+              "the LATM stream: PES of stream 0xC1 with LOAS frames, no PCR, in order");
+        check(st0.output == (AacTranscoder::available() ? 4 : 5) && st1.output == 0,
+              "the statistics say both forms for the DAB+ service");
     }
 
     {
