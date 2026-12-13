@@ -3,6 +3,24 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## 2.10.0
+
+Output
+- The RDS stream of a service has the whole dynamic label and the slides
+  in the forms IEC 62106 has for them, next to the manufacturer's commands
+  (`dl` 0x01 and 0x02) of the versions before, which stay.
+  - The label as a "DAB dynamic label message" of UECP (MEC 0xAA): the DAB
+    character set and up to 128 bytes, as on DAB itself - in EBU Latin when
+    that has all the characters, else UTF-8, else UCS-2. Its DL Plus tags
+    follow as they are in a "DAB dynamic label command" (MEC 0x48); a label
+    that ended is removed with command 1.
+  - The slides as the slideshow of RDS2 (IEC 62106-6:2023 annex F, the ODA
+    0xFF80) the way UECP carries it: the image as a file of the RDS2 file
+    transfer (MEC 0x55), the assignment of pipe 0 (MEC 0x51) and the
+    directory trigger group (MEC 0x56) that says which slide is on.
+- A slide goes out in both forms: about twice the bytes of its image every
+  20 s in the RDS stream of a service someone takes.
+
 ## 2.9.3
 
 Build
