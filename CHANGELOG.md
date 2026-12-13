@@ -3,7 +3,7 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
-## Unreleased
+## 2.12.0
 
 Input
 - The Reed-Solomon code of the DAB+ superframes (RS(120, 110), ETSI TS
