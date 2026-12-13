@@ -43,7 +43,8 @@ std::vector<RdsText> rdsRadioTextParts(const std::string& utf8);
 // designation "dl" and the command 0x01, then the text - at most
 // UECP_LABEL_MAX bytes of it, cut between two characters. RadioText has 64
 // characters of the RDS character set; a DAB label has up to 128 of any.
-// Empty without a text.
+// Empty without a text. Deprecated: uecpDabLabelFrame() is the form of the
+// standard, and a later version no longer sends this one.
 constexpr size_t UECP_LABEL_MAX = 250;
 std::vector<uint8_t> uecpLabelFrame(const std::string& utf8);
 
@@ -74,7 +75,9 @@ std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool ab_fla
 // number of the piece and how many pieces there are (2 bytes each, high byte
 // first), then up to UECP_SLIDE_PIECE bytes of the file. A receiver has the
 // slide when it has all its pieces. No frames for an empty file or one of
-// more than UECP_SLIDE_MAX bytes.
+// more than UECP_SLIDE_MAX bytes. Deprecated: the slideshow of RDS2
+// (uecpRftFileFrames()) is the form of the standard, and a later version no
+// longer sends these.
 constexpr size_t UECP_SLIDE_PIECE = 240;
 constexpr size_t UECP_SLIDE_MAX = 128 * 1024;
 std::vector<std::vector<uint8_t>> uecpSlideFrames(uint8_t slide, const uint8_t* data, size_t len);
