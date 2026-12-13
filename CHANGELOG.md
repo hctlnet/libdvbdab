@@ -3,7 +3,7 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
-## Unreleased
+## 2.11.0
 
 Output
 - A new DAB+ output, `DVBDAB_AAC_LC_AND_LATM` (`DVBDAB_HAVE_AAC_LC_AND_LATM`):
