@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <functional>
 #include <ctime>
 #include "ts_tables.hpp"
@@ -175,6 +176,12 @@ public:
     /// at once when they change.
     void setTraffic(uint16_t sid, bool tp, bool ta);
 
+    /// The services whose traffic announcement on now may interrupt this
+    /// one (EON: the RDS group 14B with their PI and TA(ON), see
+    /// uecpEonTrafficFrame): with the RadioText while it lasts, at once when
+    /// it starts, and once with TA(ON) off when it ended.
+    void setOtherTraffic(uint16_t sid, const std::set<uint16_t>& on);
+
     /// The same as RadioText "artist - title" (or the title alone)
     void setNowPlaying(uint16_t sid, const std::string& title, const std::string& artist = "");
 
@@ -308,6 +315,9 @@ private:
         std::vector<uint8_t> dab_frames;  // the whole label and its DL Plus tags, as UECP has them for DAB
         std::vector<uint8_t> traffic_frame;  // TP and TA, once it had one of them
         uint8_t traffic{0};                  // TP (bit 1) and TA (bit 0) in it
+        // the other services with an announcement for it: PI(ON) -> on now
+        // (an ended one goes out once more, off)
+        std::map<uint16_t, bool> other_traffic;
         // the DL Plus tags of the label ({content type, start, length - 1} in its characters)
         std::vector<std::array<uint8_t, 3>> tags;
         bool item_toggle{false}, item_running{false};

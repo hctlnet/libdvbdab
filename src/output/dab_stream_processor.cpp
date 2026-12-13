@@ -506,16 +506,31 @@ void DabStreamProcessor::setAnnouncements(const std::vector<DABAnnouncement>& li
 // Traffic announcements (EN 300 401 clause 8.1.6; TS 101 756 table 14: ASu
 // and ASw bit 1, road traffic flash) as RDS TP and TA: TP - the service may
 // be interrupted by them (FIG 0/18) or carries one now; TA - its audio
-// carries one now (FIG 0/19 names its subchannel)
+// carries one now (FIG 0/19 names its subchannel). A service that one in
+// its cluster may interrupt, carried by another service, has the PI of that
+// one with TA(ON) (EON, group 14B): a receiver can switch over for it.
 void DabStreamProcessor::updateTraffic() {
     constexpr uint16_t ROAD_TRAFFIC = 1u << 1;
     for (const auto& svc : services_) {
         bool ta = false;
+        std::set<uint16_t> other;
         for (const auto& a : announcements_) {
-            ta = ta || ((a.types & ROAD_TRAFFIC) && a.subchannel_id == svc.subchannel_id);
+            if (!(a.types & ROAD_TRAFFIC)) continue;
+            if (a.subchannel_id == svc.subchannel_id) {
+                ta = true;
+                continue;
+            }
+            if (!(svc.announcement_support & ROAD_TRAFFIC)) continue;
+            const auto& cl = svc.announcement_clusters;
+            if (std::find(cl.begin(), cl.end(), a.cluster) == cl.end()) continue;
+            for (const auto& carrier : services_) {
+                if (carrier.subchannel_id == a.subchannel_id) other.insert(carrier.sid);
+            }
         }
         bool tp = (svc.announcement_support & ROAD_TRAFFIC) || ta;
         muxer_.setTraffic(svc.sid, tp, ta);
+        if (ta) other.clear();   // (it carries one itself)
+        muxer_.setOtherTraffic(svc.sid, other);
     }
 }
 

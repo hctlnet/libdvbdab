@@ -246,6 +246,27 @@ void TsMuxer::setTraffic(uint16_t sid, bool tp, bool ta) {
     rt.sent_pts = -1;
 }
 
+void TsMuxer::setOtherTraffic(uint16_t sid, const std::set<uint16_t>& on) {
+    auto it = radio_text_.find(sid);
+    if (on.empty() && (it == radio_text_.end() || it->second.other_traffic.empty())) return;
+    auto& rt = radio_text_[sid];
+    bool changed = false;
+    for (auto& [pi, now] : rt.other_traffic) {
+        if (now && !on.count(pi)) {
+            now = false;
+            changed = true;
+        }
+    }
+    for (uint16_t pi : on) {
+        auto o = rt.other_traffic.find(pi);
+        if (o == rt.other_traffic.end() || !o->second) {
+            rt.other_traffic[pi] = true;
+            changed = true;
+        }
+    }
+    if (changed) rt.sent_pts = -1;
+}
+
 void TsMuxer::outputRadioTexts(int64_t pts) {
     for (auto& [sid, rt] : radio_text_) {
         // a long label: its next part when this one was on long enough
@@ -261,6 +282,11 @@ void TsMuxer::outputRadioTexts(int64_t pts) {
         // need not be on one time line); when to send goes by the tick
         auto own = last_audio_pts_.find(sid);
         std::vector<uint8_t> frames = rt.traffic_frame;
+        for (auto o = rt.other_traffic.begin(); o != rt.other_traffic.end();) {
+            std::vector<uint8_t> f = uecpEonTrafficFrame(sid, o->first, true, o->second);
+            frames.insert(frames.end(), f.begin(), f.end());
+            o = o->second ? std::next(o) : rt.other_traffic.erase(o);   // an ended one once
+        }
         frames.insert(frames.end(), rt.frame.begin(), rt.frame.end());
         frames.insert(frames.end(), rt.plus_frame.begin(), rt.plus_frame.end());
         frames.insert(frames.end(), rt.label_frame.begin(), rt.label_frame.end());

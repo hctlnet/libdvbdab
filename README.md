@@ -167,10 +167,15 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     subchannel) has TP and TA - the TA/TP message of UECP (MEC 0x03) with
     the RadioText, at once when it changes. A switching that is not
     repeated for 5 s is over (it comes at least once a second while it
-    lasts; its end may be lost). Services of the cluster of an announcement
-    that another service carries are not told (stations send their own
-    announcement as a rule, but BR, hr and SWR have clusters of several
-    services with one of them carrying it).
+    lasts; its end may be lost).
+  - A traffic announcement for the cluster of a service that another
+    service carries (BR, hr and SWR have clusters of several services, one
+    of them carrying it): the RDS of the service has the RDS group 14B of
+    EON (IEC 62106-2) with the PI of the carrier - its SId - and TA(ON), as
+    a free-format group of UECP (MEC 0x24), with the RadioText while the
+    announcement lasts and once with TA(ON) off at its end (2.12 on). A
+    receiver can switch to the carrier for it, as a car radio does; Kodi
+    passes the group by.
 
 - **EPG Support**
   - The programme information files of the binary SPI/EPG (ETSI TS 102 371,

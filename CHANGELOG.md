@@ -55,6 +55,12 @@ Output
   minutes switchings on all four ensembles watched (BR, hr, NDR, SWR);
   live through tvh-decap the hr services that carried an announcement had
   TA for its 20 to 41 s.
+- A traffic announcement that another service of the cluster carries: the
+  RDS of the service has the group 14B of EON with the PI (SId) of the
+  carrier and TA(ON), as a free-format group of UECP (MEC 0x24) - a
+  receiver can switch over for it. Kodi passes it by (it reads TA/TP of
+  other services as its own, so the TA/TP message with their programme
+  service number would not do).
 
 Build
 - `DVBDAB_AAC_DECODER`: the decoder of DAB+ for transcoding - `FFMPEG`, the
