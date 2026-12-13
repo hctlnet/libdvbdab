@@ -9,6 +9,7 @@
 #include "../src/ensemble_manager.hpp"
 #include "../src/logging.h"
 #include "../src/utils/crc_utils.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -174,6 +175,7 @@ static Bytes superframe(uint8_t fill) {
 
 struct TsOut {
     std::map<uint16_t, Bytes> sec;
+    std::map<uint16_t, Bytes> rds;           // the payload of the RDS PIDs (0x1100 + subchannel)
     std::set<uint16_t> programs;             // of the last PAT
     std::map<uint16_t, std::string> names;   // of the last SDT sections
     int pat_version = -1, pat_changes = 0;
@@ -207,10 +209,11 @@ struct TsOut {
         for (size_t o = 0; o + 188 <= len; o += 188) {
             const uint8_t* k = d + o;
             uint16_t pid = static_cast<uint16_t>((k[1] & 0x1F) << 8 | k[2]);
-            if (pid != 0 && pid != 0x11) continue;
             size_t pl = 4;
             if (k[3] & 0x20) pl = 5 + k[4];
             if (pl >= 188) continue;
+            if (pid >= 0x1100 && pid < 0x1140) rds[pid].insert(rds[pid].end(), k + pl, k + 188);
+            if (pid != 0 && pid != 0x11) continue;
             Bytes& b = sec[pid];
             if (k[1] & 0x40) {
                 size_t ptr = k[pl];
@@ -325,6 +328,64 @@ int main() {
         check(b && b->bitrate == 24 && b->dabplus, "EEP 3-A with 18 capacity units is 24 kbit/s");
         check(c && c->bitrate == 32, "EEP 1-B with 27 capacity units is 32 kbit/s");
         check(c && c->label == "\xC5\xB8", "a label in the DAB character set (0x8F is Y with diaeresis)");
+    }
+    {
+        // announcements: who supports them (FIG 0/18) and which are on
+        // (FIG 0/19); the programme guide in the X-PAD of a service (FIG 0/13)
+        DABParser p;
+        Fic fic;
+        fic.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3), subch_eep(3, 18, 3)}))});
+        fic.config2 = fig0(2, cat({service(0x1001, 1, true), service(0x1002, 2, true), service(0x1003, 3, true)}));
+        // 0x1001: road traffic, cluster 5; 0x1002: road traffic and news, clusters 5 and 7
+        Bytes support = fig0(18, {0x10, 0x01, 0x00, 0x02, 0x01, 0x05, 0x10, 0x02, 0x00, 0x12, 0x02, 0x05, 0x07});
+        // FIG 0/13: 0x1001 the slideshow (X-PAD type 12) and the programme guide in data groups on X-PAD
+        // type 8 (DSCTy 60, MOT); 0x1003 a programme guide with conditional access (not taken)
+        Bytes apps = fig0(13, {0x10, 0x01, 0x02, 0x00, 0x42, 0x0C, 0x3C, 0x00, 0xE2, 0x08, 0x3C,
+                               0x10, 0x03, 0x01, 0x00, 0xE2, 0x88, 0x3C});
+        auto switching = [](uint8_t cluster, uint16_t asw, int subch) {
+            return fig0(19, {cluster, static_cast<uint8_t>(asw >> 8), static_cast<uint8_t>(asw),
+                             static_cast<uint8_t>(0x80 | subch)});
+        };
+        fic.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two"),
+                      label(1, 0x1003, "Three"), support, apps};
+        int n = 0;
+        feed(p, fic, 70, n);
+        const DABEnsemble& e = p.get_ensemble();
+        const DABService *a = find(e, 0x1001), *b = find(e, 0x1002), *c = find(e, 0x1003);
+        check(a && a->announcement_support == 0x0002 && a->announcement_clusters == Bytes{5} && b &&
+                  b->announcement_support == 0x0012 && b->announcement_clusters == Bytes({5, 7}) && c &&
+                  c->announcement_support == 0 && c->announcement_clusters.empty(),
+              "FIG 0/18: the announcement types and clusters of each service");
+        check(a && a->xpad_spi_type == 8 && c && c->xpad_spi_type == 0,
+              "FIG 0/13: the X-PAD application type of the programme guide, none with conditional access");
+        uint32_t r0 = p.announcement_revision();
+        check(p.announcements().empty(), "no announcement before FIG 0/19");
+        fic.labels.push_back(switching(5, 0x0002, 1));
+        feed(p, fic, 30, n);
+        auto on = p.announcements();
+        check(on.size() == 1 && on[0].cluster == 5 && on[0].types == 0x0002 && on[0].subchannel_id == 1 &&
+                  p.announcement_revision() != r0,
+              "FIG 0/19: a traffic announcement on subchannel 1 for cluster 5");
+        uint32_t r1 = p.announcement_revision();
+        feed(p, fic, 30, n);
+        check(p.announcement_revision() == r1, "repeated, it is no change");
+        fic.labels.back() = switching(5, 0, 1);
+        feed(p, fic, 10, n);
+        check(p.announcements().empty() && p.announcement_revision() != r1, "ASw all zero ends it");
+        fic.labels.back() = switching(5, 0x0002, 1);
+        feed(p, fic, 10, n);
+        fic.labels.pop_back();
+        feed(p, fic, 200, n);
+        check(p.announcements().size() == 1, "one that is not repeated is still on for 5 s");
+        feed(p, fic, 20, n);
+        check(p.announcements().empty(), "and over after that (its end may be lost)");
+        // before V2.1.1 the bit after the New flag was the Region flag, a region byte after it
+        fic.labels.push_back(fig0(19, {0x07, 0x00, 0x10, 0xC2, 0x11, 0x05, 0x00, 0x02, 0x81}));
+        feed(p, fic, 10, n);
+        on = p.announcements();
+        check(on.size() == 2 && on[0].cluster == 5 && on[0].subchannel_id == 1 && on[1].cluster == 7 &&
+                  on[1].types == 0x0010 && on[1].subchannel_id == 2,
+              "an entry with the Region flag of the older versions: its region byte is skipped");
     }
     {
         // language, programme type, country and time of the FIC
@@ -576,6 +637,36 @@ int main() {
         one.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1002, "Two")};
         st.run(one, {2}, 700);
         check(st.out.programs == std::set<uint16_t>{0x1002}, "a service that left is no longer in the PAT");
+    }
+    {
+        // traffic announcements through a streamer: TP and TA in the RDS of
+        // the services (UECP MEC 0x03 in a frame: length 4, element, DSN, PSN, flags)
+        Fic fic;
+        fic.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3)})),
+                          fig0(2, cat({service(0x1001, 1, true), service(0x1002, 2, true)}))});
+        // both in cluster 5 for road traffic
+        fic.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two"),
+                      fig0(18, {0x10, 0x01, 0x00, 0x02, 0x01, 0x05, 0x10, 0x02, 0x00, 0x02, 0x01, 0x05})};
+        Stream st;
+        st.run(fic, {1, 2}, 300);
+        auto has = [&](uint16_t pid, uint8_t flags, size_t from) {
+            const Bytes want = {0x04, 0x03, 0x00, 0x00, flags};
+            const Bytes& r = st.out.rds[pid];
+            return from <= r.size() && std::search(r.begin() + static_cast<std::ptrdiff_t>(from), r.end(), want.begin(),
+                                                   want.end()) != r.end();
+        };
+        check(has(0x1101, 0x02, 0) && has(0x1102, 0x02, 0) && !has(0x1101, 0x03, 0),
+              "a streamer: TP in the RDS of the services that support traffic announcements");
+        size_t m1 = st.out.rds[0x1101].size(), m2 = st.out.rds[0x1102].size();
+        // a traffic announcement for cluster 5 in the audio of 0x1002 (subchannel 2)
+        fic.labels.push_back(fig0(19, {0x05, 0x00, 0x02, 0x82}));
+        st.run(fic, {1, 2}, 100);
+        check(has(0x1102, 0x03, m2) && !has(0x1101, 0x03, m1),
+              "TA in the RDS of the service whose audio carries the announcement, not in the other");
+        m2 = st.out.rds[0x1102].size();
+        fic.labels.back() = fig0(19, {0x05, 0x00, 0x00, 0x02});
+        st.run(fic, {1, 2}, 100);
+        check(has(0x1102, 0x02, m2), "and TP alone again at its end");
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

@@ -20,6 +20,22 @@ Input
 - The service statistics count it: `rs_corrected`, `rs_failed`,
   `headers_repaired` (`DVBDAB_HAVE_RS`); `EtiFrameCheckedCallback` of the C++
   API tells damaged subchannels next to lost ones.
+- The programme guide in the X-PAD of an audio service (FIG 0/13: the SPI
+  user application in data groups on an X-PAD application type) goes into
+  the programme guide like that of a data service. Antenne Bayern (7°E,
+  ensemble Bayern) sends its service information and its logos (PNG,
+  32x32 to 320x240) this way, about every 2.5 minutes; no schedules.
+- The X-PAD: a data group length indicator no longer drops the MOT data
+  group of the slideshow that is open - it is for the data group that
+  starts next, which may be one of another application. A user application
+  in data groups is continued with the next application type (EN 300 401
+  clause 7.4.3), in a frame without contents indicator as well.
+- The MOT objects of the programme guide are told apart by their carousel
+  (a packet subchannel or the X-PAD of a service) and transport id; two
+  carousels with the same transport id parsed each other's file anew.
+- C++ API: `DABService` has `announcement_support`,
+  `announcement_clusters` and `xpad_spi_type`; `DABAnnouncement` is an
+  announcement on air.
 
 Output
 - Transcoding: after lost AUs, or one that did not decode, the decoder of
@@ -31,6 +47,14 @@ Output
 - A short PES with the PCR in its only TS packet (after a gap in the audio)
   had 0xFF bytes in the payload after it; they are stuffing in the
   adaptation field now.
+- Traffic announcements as RDS TP and TA (`DVBDAB_HAVE_TRAFFIC`): TP for a
+  service that road traffic announcements may interrupt (FIG 0/18), TP and
+  TA for the one whose audio carries one that is on (FIG 0/19), as the
+  TA/TP message of UECP (MEC 0x03) in its RDS stream - with the RadioText,
+  at once when it changes. Kodi and TVF read it. Measured on 7°E: in 20
+  minutes switchings on all four ensembles watched (BR, hr, NDR, SWR);
+  live through tvh-decap the hr services that carried an announcement had
+  TA for its 20 to 41 s.
 
 Build
 - `DVBDAB_AAC_DECODER`: the decoder of DAB+ for transcoding - `FFMPEG`, the

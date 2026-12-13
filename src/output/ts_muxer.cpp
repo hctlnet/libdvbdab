@@ -234,6 +234,18 @@ void TsMuxer::setNowPlaying(uint16_t sid, const std::string& title, const std::s
     setRadioText(sid, artist.empty() ? title : artist + " - " + title);
 }
 
+void TsMuxer::setTraffic(uint16_t sid, bool tp, bool ta) {
+    uint8_t flags = static_cast<uint8_t>((tp ? 0x02 : 0) | (ta ? 0x01 : 0));
+    // (a service that never had TP or TA goes on without the frame)
+    auto it = radio_text_.find(sid);
+    if (!flags && (it == radio_text_.end() || it->second.traffic_frame.empty())) return;
+    auto& rt = radio_text_[sid];
+    if (!rt.traffic_frame.empty() && rt.traffic == flags) return;
+    rt.traffic = flags;
+    rt.traffic_frame = uecpTrafficFrame(tp, ta);
+    rt.sent_pts = -1;
+}
+
 void TsMuxer::outputRadioTexts(int64_t pts) {
     for (auto& [sid, rt] : radio_text_) {
         // a long label: its next part when this one was on long enough
@@ -248,7 +260,8 @@ void TsMuxer::outputRadioTexts(int64_t pts) {
         // stamped with the time of its own audio (the services of an ensemble
         // need not be on one time line); when to send goes by the tick
         auto own = last_audio_pts_.find(sid);
-        std::vector<uint8_t> frames = rt.frame;
+        std::vector<uint8_t> frames = rt.traffic_frame;
+        frames.insert(frames.end(), rt.frame.begin(), rt.frame.end());
         frames.insert(frames.end(), rt.plus_frame.begin(), rt.plus_frame.end());
         frames.insert(frames.end(), rt.label_frame.begin(), rt.label_frame.end());
         frames.insert(frames.end(), rt.dab_frames.begin(), rt.dab_frames.end());

@@ -131,6 +131,11 @@ public:
     }
     int64_t frames() const { return fic_frame_; }
 
+    /// The announcements on air (FIG 0/19), and a counter that goes up
+    /// with every one that starts, changes or ends
+    std::vector<DABAnnouncement> announcements() const;
+    uint32_t announcement_revision() const { return announcement_revision_; }
+
     /// That time as of the last frame; false when the ensemble sent none
     bool utc_now(int64_t& utc_ms) const {
         if (utc_frame_ < 0) return false;
@@ -235,6 +240,23 @@ private:
     std::map<uint32_t, int64_t> service_seen_;
     std::map<int, int64_t> subch_seen_;
     uint32_t revision_ = 0;
+
+    // Announcement support of a service (FIG 0/18): its ASu flags and clusters
+    std::map<uint32_t, std::pair<uint16_t, std::vector<uint8_t>>> announcement_support_;
+    // Announcements on air (FIG 0/19), by cluster; one that is not repeated
+    // for ANNOUNCEMENT_TIMEOUT_FRAMES is over (it is sent at least once a
+    // second while it lasts, EN 300 401 clause 8.1.6.2; its end may be lost)
+    struct Announcement {
+        uint16_t types{0};
+        uint8_t subchannel_id{0};
+        int64_t frame{0};   // the FIC frame it was in last
+    };
+    std::map<uint8_t, Announcement> announcements_;
+    uint32_t announcement_revision_ = 0;
+    static constexpr int64_t ANNOUNCEMENT_TIMEOUT_FRAMES = 209;   // 5 s
+    void expire_announcements();
+    // The X-PAD application type of the programme guide of a service (FIG 0/13)
+    std::map<uint32_t, uint8_t> xpad_spi_;
 
     // Language of a subchannel (FIG 0/5), programme type of a service (FIG 0/17)
     std::map<int, uint8_t> subch_language_;

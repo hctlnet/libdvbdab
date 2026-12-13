@@ -97,6 +97,10 @@ void DABParser::reset() {
     subch_language_.clear();
     pty_static_.clear();
     pty_dynamic_.clear();
+    announcement_support_.clear();
+    if (!announcements_.empty()) announcement_revision_++;
+    announcements_.clear();
+    xpad_spi_.clear();
     has_country_ = false;
     ecc_ = 0;
     lto_half_hours_ = 0;
@@ -159,6 +163,7 @@ bool DABParser::process_eti_frame(const uint8_t* frame, size_t len) {
 
     fic_frame_++;
     process_fic(fic_data, fic_len, fc.mid);
+    expire_announcements();
 
     if (!service_map_.empty()) {
         drop_stale();
@@ -627,6 +632,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 int scids = (data[pos] >> 4) & 0x0F;
                 int num_apps = data[pos] & 0x0F;
                 pos++;
+                uint8_t spi_type = 0;
 
                 for (int i = 0; i < num_apps && pos + 2 <= len; i++) {
                     uint16_t ua_word = (data[pos] << 8) | data[pos + 1];
@@ -662,9 +668,69 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                     if (ua_type == 0x007 && ua_data && ua_len >= 2) {
                         LOG_INFO(FIC, "  -> EPG/SPI data service detected!");
                     }
+                    // the programme guide (SPI, user application 7) in the
+                    // X-PAD of the audio of a programme service (clause
+                    // 6.3.6): CA flag, CAOrg flag, Rfu, X-PAD application
+                    // type; DG flag (0: in MSC data groups), Rfu, DSCTy. Its
+                    // data groups start with that type and go on with the
+                    // next (clause 7.4.3); the user defined types are 4 to 11
+                    // and 16 to 30.
+                    if (!pd && scids == 0 && ua_type == 0x007 && ua_data && ua_len >= 2 &&
+                        !(ua_data[0] & 0x80) && !(ua_data[1] & 0x80)) {
+                        uint8_t appty = ua_data[0] & 0x1F;
+                        if ((appty >= 4 && appty <= 10) || (appty >= 16 && appty <= 29)) spi_type = appty;
+                    }
 
                     pos += ua_len;
                 }
+                // (the FIG lists all the user applications of the component)
+                if (!pd && scids == 0) {
+                    if (spi_type) xpad_spi_[sid] = spi_type;
+                    else xpad_spi_.erase(sid);
+                }
+            }
+            break;
+        }
+
+        case 18: {
+            // FIG 0/18 - Announcement support (clause 8.1.6.1): SId, ASu
+            // flags, Rfa (5 bits), number of clusters (3 bits), the clusters
+            int pos = 0;
+            while (pos + 5 <= len) {
+                uint32_t sid = (data[pos] << 8) | data[pos + 1];
+                uint16_t asu = static_cast<uint16_t>((data[pos + 2] << 8) | data[pos + 3]);
+                int n = data[pos + 4] & 0x07;
+                pos += 5;
+                if (pos + n > len) break;
+                announcement_support_[sid] = {asu, std::vector<uint8_t>(data + pos, data + pos + n)};
+                pos += n;
+            }
+            break;
+        }
+
+        case 19: {
+            // FIG 0/19 - Announcement switching (clause 8.1.6.2): cluster, ASw
+            // flags, New flag, Rfa, SubChId; ASw all zero ends it. (Before
+            // V2.1.1 the bit after the New flag was the Region flag: with it a
+            // byte of the region follows.)
+            int pos = 0;
+            while (pos + 4 <= len) {
+                uint8_t cluster = data[pos];
+                uint16_t asw = static_cast<uint16_t>((data[pos + 1] << 8) | data[pos + 2]);
+                bool region = data[pos + 3] & 0x40;
+                uint8_t subch = data[pos + 3] & 0x3F;
+                pos += 4 + (region ? 1 : 0);
+                auto it = announcements_.find(cluster);
+                if (!asw) {
+                    if (it != announcements_.end()) {
+                        announcements_.erase(it);
+                        announcement_revision_++;
+                    }
+                    continue;
+                }
+                if (it == announcements_.end() || it->second.types != asw || it->second.subchannel_id != subch)
+                    announcement_revision_++;
+                announcements_[cluster] = {asw, subch, fic_frame_};
             }
             break;
         }
@@ -952,6 +1018,23 @@ void DABParser::build_no_fic_ensemble() {
     labelled_ = true;
 }
 
+void DABParser::expire_announcements() {
+    for (auto it = announcements_.begin(); it != announcements_.end();) {
+        if (fic_frame_ - it->second.frame > ANNOUNCEMENT_TIMEOUT_FRAMES) {
+            it = announcements_.erase(it);
+            announcement_revision_++;
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::vector<DABAnnouncement> DABParser::announcements() const {
+    std::vector<DABAnnouncement> v;
+    for (const auto& [cluster, a] : announcements_) v.push_back({cluster, a.types, a.subchannel_id});
+    return v;
+}
+
 void DABParser::build_ensemble() {
     DABEnsemble e;
     e.eid = ensemble_id_;
@@ -989,6 +1072,11 @@ void DABParser::build_ensemble() {
         if (svc.pty == 0) {
             if (auto dy = pty_dynamic_.find(sid); dy != pty_dynamic_.end()) svc.pty = dy->second;
         }
+        if (auto as = announcement_support_.find(sid); as != announcement_support_.end()) {
+            svc.announcement_support = as->second.first;
+            svc.announcement_clusters = as->second.second;
+        }
+        if (auto x = xpad_spi_.find(sid); x != xpad_spi_.end()) svc.xpad_spi_type = x->second;
 
         e.services.push_back(svc);
     }
@@ -1001,7 +1089,9 @@ void DABParser::build_ensemble() {
     auto same = [](const DABService& a, const DABService& b) {
         return a.sid == b.sid && a.label == b.label && a.bitrate == b.bitrate &&
                a.subchannel_id == b.subchannel_id && a.dabplus == b.dabplus &&
-               a.language == b.language && a.pty == b.pty;
+               a.language == b.language && a.pty == b.pty &&
+               a.announcement_support == b.announcement_support &&
+               a.announcement_clusters == b.announcement_clusters && a.xpad_spi_type == b.xpad_spi_type;
     };
     bool changed = e.eid != ensemble_.eid || e.label != ensemble_.label ||
                    e.has_country != ensemble_.has_country || e.ecc != ensemble_.ecc ||

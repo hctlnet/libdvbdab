@@ -170,6 +170,11 @@ public:
     void setRadioTextPlus(uint16_t sid, const std::string& text, const std::vector<std::array<uint8_t, 3>>& tags,
                           bool item_toggle, bool item_running);
 
+    /// Traffic announcements of a service as RDS TP and TA (UECP TA/TP): TP
+    /// - it has them, TA - one is on now. They go out with its RadioText,
+    /// at once when they change.
+    void setTraffic(uint16_t sid, bool tp, bool ta);
+
     /// The same as RadioText "artist - title" (or the title alone)
     void setNowPlaying(uint16_t sid, const std::string& title, const std::string& artist = "");
 
@@ -301,6 +306,8 @@ private:
         std::vector<uint8_t> plus_frame;  // its RT+ tags, when it has some
         std::vector<uint8_t> label_frame; // the whole label, for receivers that know that
         std::vector<uint8_t> dab_frames;  // the whole label and its DL Plus tags, as UECP has them for DAB
+        std::vector<uint8_t> traffic_frame;  // TP and TA, once it had one of them
+        uint8_t traffic{0};                  // TP (bit 1) and TA (bit 0) in it
         // the DL Plus tags of the label ({content type, start, length - 1} in its characters)
         std::vector<std::array<uint8_t, 3>> tags;
         bool item_toggle{false}, item_running{false};

@@ -141,6 +141,7 @@ void DabStreamProcessor::addService(const TsService& service) {
     services_.push_back(svc);
     subch_to_sid_[svc.subchannel_id] = svc.sid;
     muxer_.addService(svc);
+    updateTraffic();
     // its logos, when they came before it
     std::set<std::string> urls;
     for (const auto& r : logo_refs_) {
@@ -393,6 +394,7 @@ void DabStreamProcessor::startService(uint8_t subchannel_id) {
             mp2_decoders_[subchannel_id] = std::move(decoder);
         }
     }
+    attachXpadSpi(subchannel_id);
 
     muxer_configured_ = true;
 }
@@ -477,9 +479,84 @@ void DabStreamProcessor::stopService(uint8_t subchannel_id) {
     aac_said_.erase(subchannel_id);
     mp2_decoders_.erase(subchannel_id);
     slide_decoders_.erase(subchannel_id);
+    xpad_spi_decoders_.erase(subchannel_id);
+    xpad_spi_attached_.erase(subchannel_id);
     mp2_last_frame_.erase(subchannel_id);
     auto it = subch_to_sid_.find(subchannel_id);
     if (it != subch_to_sid_.end()) muxer_.dropAudio(it->second);
+}
+
+void DabStreamProcessor::updateServiceAnnouncements(uint16_t sid, uint16_t support,
+                                                    const std::vector<uint8_t>& clusters) {
+    bool changed = false;
+    for (auto& s : services_) {
+        if (s.sid != sid || (s.announcement_support == support && s.announcement_clusters == clusters)) continue;
+        s.announcement_support = support;
+        s.announcement_clusters = clusters;
+        changed = true;
+    }
+    if (changed) updateTraffic();
+}
+
+void DabStreamProcessor::setAnnouncements(const std::vector<DABAnnouncement>& list) {
+    announcements_ = list;
+    updateTraffic();
+}
+
+// Traffic announcements (EN 300 401 clause 8.1.6; TS 101 756 table 14: ASu
+// and ASw bit 1, road traffic flash) as RDS TP and TA: TP - the service may
+// be interrupted by them (FIG 0/18) or carries one now; TA - its audio
+// carries one now (FIG 0/19 names its subchannel)
+void DabStreamProcessor::updateTraffic() {
+    constexpr uint16_t ROAD_TRAFFIC = 1u << 1;
+    for (const auto& svc : services_) {
+        bool ta = false;
+        for (const auto& a : announcements_) {
+            ta = ta || ((a.types & ROAD_TRAFFIC) && a.subchannel_id == svc.subchannel_id);
+        }
+        bool tp = (svc.announcement_support & ROAD_TRAFFIC) || ta;
+        muxer_.setTraffic(svc.sid, tp, ta);
+    }
+}
+
+void DabStreamProcessor::updateServiceXpadSpi(uint16_t sid, uint8_t type) {
+    for (auto& s : services_) {
+        if (s.sid != sid || s.xpad_spi_type == type) continue;
+        s.xpad_spi_type = type;
+        attachXpadSpi(s.subchannel_id);
+    }
+}
+
+// The programme guide in the X-PAD of an audio service that is started: its
+// data groups go through a MOT decoder of their own to the programme guide
+void DabStreamProcessor::attachXpadSpi(uint8_t subchannel_id) {
+    uint8_t type = 0;
+    for (const auto& s : services_) {
+        if (s.subchannel_id == subchannel_id) type = s.xpad_spi_type;
+    }
+    auto plus = dabplus_decoders_.find(subchannel_id);
+    auto mp2 = mp2_decoders_.find(subchannel_id);
+    auto set = [&](uint8_t t, std::function<void(const uint8_t*, size_t)> cb) {
+        if (plus != dabplus_decoders_.end()) plus->second->setAppDataGroupCallback(t, std::move(cb));
+        else if (mp2 != mp2_decoders_.end()) mp2->second->setAppDataGroupCallback(t, std::move(cb));
+    };
+    auto had = xpad_spi_attached_.find(subchannel_id);
+    if (had != xpad_spi_attached_.end()) {
+        if (had->second == type) return;
+        set(had->second, nullptr);
+        xpad_spi_attached_.erase(had);
+    }
+    xpad_spi_decoders_.erase(subchannel_id);
+    if (!type || (plus == dabplus_decoders_.end() && mp2 == mp2_decoders_.end())) return;
+    auto mot = std::make_unique<PacketDecoder>();
+    uint32_t source = 0x100u + subchannel_id;
+    mot->setMotCallback([this, source](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len) {
+        onMotObject(source, tid, hdr, data, len);
+    });
+    PacketDecoder* m = mot.get();
+    set(type, [m](const uint8_t* data, size_t len) { m->feedDataGroup(data, len); });
+    xpad_spi_decoders_[subchannel_id] = std::move(mot);
+    xpad_spi_attached_[subchannel_id] = type;
 }
 
 void DabStreamProcessor::startAllServices() {
@@ -518,9 +595,16 @@ void DabStreamProcessor::updateServiceInfo(uint16_t sid, const std::string& lang
 // the images that names
 void DabStreamProcessor::onMotObject(uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
                                      size_t file_len) {
-    // every object once (by its transport id), to see what a data service carries
-    if (mot_objects_seen_.size() < 4096 && mot_objects_seen_.insert(tid).second) {
-        LOG_DEBUG(MOT, "object 0x" << std::hex << tid << std::dec << ": \"" << hdr.content_name
+    onMotObject(0, tid, hdr, file_data, file_len);
+}
+
+void DabStreamProcessor::onMotObject(uint32_t source, uint16_t tid, const MOTHeaderInfo& hdr,
+                                     const uint8_t* file_data, size_t file_len) {
+    uint64_t key = static_cast<uint64_t>(source) << 16 | tid;
+    // every object once (by its carousel and transport id), to see what a data service carries
+    if (mot_objects_seen_.size() < 4096 && mot_objects_seen_.insert(key).second) {
+        LOG_DEBUG(MOT, "object 0x" << std::hex << tid << " of carousel 0x" << source << std::dec << ": \""
+                  << hdr.content_name
                   << "\", content type " << static_cast<int>(hdr.content_type) << "/"
                   << static_cast<int>(hdr.content_subtype) << ", " << file_len << " bytes"
                   << (file_len >= 2 && file_data[0] == 0x1F && file_data[1] == 0x8B ? " (gzip)" : ""));
@@ -535,9 +619,9 @@ void DabStreamProcessor::onMotObject(uint16_t tid, const MOTHeaderInfo& hdr, con
         uint32_t h = 2166136261u;
         for (unsigned char ch : hdr.content_name) h = (h ^ ch) * 16777619u;
         for (size_t i = 0; i < file_len; i++) h = (h ^ file_data[i]) * 16777619u;
-        auto seen = processed_files_.find(tid);
+        auto seen = processed_files_.find(key);
         if (seen == processed_files_.end() || seen->second != h) {
-            processed_files_[tid] = h;
+            processed_files_[key] = h;
             ehb_parser_.parse(hdr.content_name, file_data, file_len);
         }
     }
@@ -644,8 +728,10 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
         if (epg_decoders_.size() < MAX_DATA_SUBCHANNELS && data_subchannels_.insert(scid).second) {
             auto decoder = std::make_unique<PacketDecoder>();
 
-            decoder->setMotCallback([this](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
-                                           size_t file_len) { onMotObject(tid, hdr, file_data, file_len); });
+            decoder->setMotCallback([this, scid](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
+                                                 size_t file_len) {
+                onMotObject(1u + scid, tid, hdr, file_data, file_len);
+            });
 
             epg_decoders_[scid] = std::move(decoder);
         }

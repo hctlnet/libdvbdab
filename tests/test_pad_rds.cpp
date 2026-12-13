@@ -323,6 +323,26 @@ int main() {
         run(90000 + 600 * 2160);
         const Bytes removed = {0x00, 0x00, 0x00, 0x03, 0x48, 0x01, 0x01};
         check(at(removed, mark) < ts.size(), "no label: the command that removes it");
+
+        // TP and TA (UECP MEC 0x03 in a frame of its own: length 4, element, DSN, PSN, the flags)
+        const Bytes tp = {0x00, 0x04, 0x03, 0x00, 0x00, 0x02}, tp_ta = {0x00, 0x04, 0x03, 0x00, 0x00, 0x03};
+        check(at(tp, 0) == ts.size(), "TP and TA: no frame for a service that has none of them");
+        mark = ts.size();
+        mux.setTraffic(0x1000, true, false);
+        mux.tick(90000 + 601 * 2160);
+        check(at(tp, mark) < ts.size(), "TP: at once, with the RadioText");
+        mark = ts.size();
+        mux.setTraffic(0x1000, true, true);
+        mux.tick(90000 + 602 * 2160);
+        check(at(tp_ta, mark) < ts.size(), "TA: at once when an announcement starts");
+        mark = ts.size();
+        run(90000 + 800 * 2160);
+        check(at(tp_ta, mark) < ts.size(), "and again with the RadioText while it lasts");
+        mark = ts.size();
+        mux.setTraffic(0x1000, false, false);
+        mux.tick(90000 + 801 * 2160);
+        const Bytes none = {0x00, 0x04, 0x03, 0x00, 0x00, 0x00};
+        check(at(none, mark) < ts.size(), "and TP and TA off once it had them");
     }
 
     {
@@ -494,6 +514,68 @@ int main() {
         PadDecoder quiet;
         feed_mot(quiet, mot_dg(4, 0, true, 0x1234, image));
         check(groups == before + 1, "a decoder without a callback takes the same frames without harm");
+    }
+
+    {
+        // a user application in data groups, here the programme guide on the
+        // X-PAD application types 8 (start) and 9 (continuation) that FIG
+        // 0/13 gives it: a slideshow data group between them stays whole, a
+        // frame without contents indicator continues it with type 9
+        auto dg_of = [](uint8_t type, size_t len, uint8_t seed) {
+            Bytes dg = {static_cast<uint8_t>(0x40 | type), 0x00};   // CRC flag, no segment field
+            for (size_t i = 0; dg.size() + 2 < len; i++) dg.push_back(static_cast<uint8_t>(seed + i * 3));
+            uint16_t crc = crc16_ccitt_xor(dg.data(), dg.size());
+            dg.push_back(static_cast<uint8_t>(crc >> 8));
+            dg.push_back(static_cast<uint8_t>(crc));
+            return dg;
+        };
+        auto length_of = [](const Bytes& dg) {
+            Bytes l = {static_cast<uint8_t>(dg.size() >> 8), static_cast<uint8_t>(dg.size())};
+            uint16_t crc = crc16_ccitt_xor(l.data(), 2);
+            l.push_back(static_cast<uint8_t>(crc >> 8));
+            l.push_back(static_cast<uint8_t>(crc));
+            return l;
+        };
+        static const size_t sizes[8] = {4, 6, 8, 12, 16, 24, 32, 48};
+        // one frame of variable X-PAD: subfields (application type, bytes), with
+        // contents indicators, or without (one subfield that continues the last)
+        auto frame = [](PadDecoder& pad, const std::vector<std::pair<uint8_t, Bytes>>& subs, bool with_ci) {
+            Bytes x, data;
+            for (const auto& [app, b] : subs) {
+                int code = 0;
+                while (sizes[code] < b.size()) code++;
+                if (with_ci) x.push_back(static_cast<uint8_t>(code << 5 | app));
+                Bytes f = b;
+                f.resize(sizes[code], 0);
+                data.insert(data.end(), f.begin(), f.end());
+            }
+            if (with_ci && subs.size() < 4) x.push_back(0);   // end marker
+            x.insert(x.end(), data.begin(), data.end());
+            Bytes room(x.rbegin(), x.rend());
+            const uint8_t fpad[2] = {0x20, static_cast<uint8_t>(with_ci ? 0x02 : 0x00)};
+            pad.process(room.data(), room.size(), fpad);
+        };
+        auto part = [](const Bytes& b, size_t from, size_t to) {
+            return Bytes(b.begin() + static_cast<std::ptrdiff_t>(from), b.begin() + static_cast<std::ptrdiff_t>(to));
+        };
+        Bytes spi = dg_of(4, 60, 0x10), mot = dg_of(3, 40, 0x80);
+        PadDecoder pad;
+        std::vector<Bytes> got_spi, got_mot;
+        pad.setAppDataGroupCallback(8, [&](const uint8_t* d, size_t n) { got_spi.emplace_back(d, d + n); });
+        pad.setMotDataGroupCallback([&](const uint8_t* d, size_t n) { got_mot.emplace_back(d, d + n); });
+        frame(pad, {{1, length_of(spi)}, {8, part(spi, 0, 24)}}, true);
+        frame(pad, {{0, part(spi, 24, 48)}}, false);
+        frame(pad, {{1, length_of(mot)}, {12, part(mot, 0, 16)}}, true);
+        frame(pad, {{9, part(spi, 48, 60)}}, true);
+        frame(pad, {{13, part(mot, 16, 40)}}, true);
+        check(got_spi.size() == 1 && got_spi[0] == spi, "X-PAD data groups of a user application on types 8 and 9");
+        check(got_mot.size() == 1 && got_mot[0] == mot,
+              "and a slideshow data group that starts while one of them is open is whole as well");
+        pad.setAppDataGroupCallback(8, nullptr);
+        frame(pad, {{1, length_of(spi)}, {8, part(spi, 0, 24)}}, true);
+        frame(pad, {{9, part(spi, 24, 48)}}, true);
+        frame(pad, {{9, part(spi, 48, 60)}}, true);
+        check(got_spi.size() == 1, "an application taken away gets nothing");
     }
 
     {

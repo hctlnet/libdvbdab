@@ -22,17 +22,41 @@ constexpr uint8_t APP_DL_CONT = 3;
 constexpr uint8_t APP_MOT_START = 12;
 constexpr uint8_t APP_MOT_CONT = 13;
 
-// the application type that continues one (start of a data group -> its continuation)
-uint8_t continuation(uint8_t app_type) {
+} // namespace
+
+// the application type that continues one (start of a data group -> its
+// continuation; a user application in data groups uses two consecutive
+// types, clause 7.4.3)
+uint8_t PadDecoder::continuation(uint8_t app_type) const {
     switch (app_type) {
     case 2: return 3;    // dynamic label
     case 12: return 13;  // MOT
     case 14: return 15;  // MOT, conditional access
-    default: return app_type;
+    default:
+        for (const auto& a : apps_) {
+            if (a.type == app_type) return static_cast<uint8_t>(app_type + 1);
+        }
+        return app_type;
     }
 }
 
-} // namespace
+void PadDecoder::setAppDataGroupCallback(uint8_t start_type, DataGroupCallback cb) {
+    for (auto it = apps_.begin(); it != apps_.end(); ++it) {
+        if (it->type == start_type) {
+            if (cb) {
+                it->callback = std::move(cb);
+            } else {
+                apps_.erase(it);
+            }
+            return;
+        }
+    }
+    if (!cb) return;
+    AppDataGroups a;
+    a.type = start_type;
+    a.callback = std::move(cb);
+    apps_.push_back(std::move(a));
+}
 
 PadDecoder::PadDecoder() = default;
 PadDecoder::~PadDecoder() = default;
@@ -43,9 +67,15 @@ void PadDecoder::reset() {
     dg_.clear();
     dg_need_ = 0;
     dg_active_ = false;
+    dg_len_next_ = 0;
     mot_dg_.clear();
     mot_len_ = 0;
     mot_active_ = false;
+    for (auto& a : apps_) {
+        a.dg.clear();
+        a.len = 0;
+        a.active = false;
+    }
     seg_toggle_ = -1;
     for (auto& s : seg_) s.clear();
     seg_have_ = 0;
@@ -67,9 +97,15 @@ void PadDecoder::discontinuity() {
     dg_active_ = false;
     last_type_ = 0;
     last_len_ = 0;
+    dg_len_next_ = 0;
     mot_dg_.clear();
     mot_len_ = 0;
     mot_active_ = false;
+    for (auto& a : apps_) {
+        a.dg.clear();
+        a.len = 0;
+        a.active = false;
+    }
 }
 
 // the MOT data group has all the bytes its length indicator said
@@ -164,15 +200,16 @@ void PadDecoder::subfield(uint8_t app_type, const uint8_t* data, size_t len) {
         dg_.insert(dg_.end(), data, data + len);
     } else if (app_type == APP_DG_LENGTH) {
         // the length of the data group that begins next (EN 300 401, 7.4.5.1.1):
-        // Rfa (2 bits), length (14 bits), CRC
-        mot_dg_.clear();
-        mot_active_ = false;
-        mot_len_ = 0;
-        if (mot_callback_ && len >= 4 && crc16_ccitt_xor(data, 2) == static_cast<uint16_t>(data[2] << 8 | data[3]))
-            mot_len_ = static_cast<size_t>(data[0] & 0x3F) << 8 | data[1];
+        // Rfa (2 bits), length (14 bits), CRC. (A data group of another
+        // application that is not complete yet goes on.)
+        dg_len_next_ = 0;
+        if (len >= 4 && crc16_ccitt_xor(data, 2) == static_cast<uint16_t>(data[2] << 8 | data[3]))
+            dg_len_next_ = static_cast<size_t>(data[0] & 0x3F) << 8 | data[1];
         return;
     } else if (app_type == APP_MOT_START) {
         mot_dg_.assign(data, data + len);
+        mot_len_ = mot_callback_ ? dg_len_next_ : 0;
+        dg_len_next_ = 0;
         mot_active_ = mot_len_ > 0;
         motComplete();
         return;
@@ -183,7 +220,26 @@ void PadDecoder::subfield(uint8_t app_type, const uint8_t* data, size_t len) {
         }
         return;
     } else {
-        return;  // another application: not read here
+        // a user application in data groups (setAppDataGroupCallback)
+        for (auto& a : apps_) {
+            if (app_type == a.type) {
+                a.dg.assign(data, data + len);
+                a.len = dg_len_next_;
+                dg_len_next_ = 0;
+                a.active = a.len > 0;
+            } else if (app_type == a.type + 1 && a.active) {
+                a.dg.insert(a.dg.end(), data, data + len);
+            } else {
+                continue;
+            }
+            if (a.active && a.dg.size() >= a.len) {
+                a.active = false;
+                a.callback(a.dg.data(), a.len);
+                a.dg.clear();
+            }
+            break;
+        }
+        return;  // (others: not read here)
     }
 
     // the length of a dynamic label data group follows from its prefix (clause 7.4.5.2):
