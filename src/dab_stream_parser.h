@@ -112,6 +112,9 @@ public:
 
     /// The time of the ensemble (FIG 0/10) as of the last frame, UTC in ms since 1970
     bool utc_now(int64_t& utc_ms) const { return fic_parser_.utc_now(utc_ms); }
+    /// The announcements on air (see DABParser::announcements())
+    std::vector<DABAnnouncement> announcements() const { return fic_parser_.announcements(); }
+    uint32_t announcement_revision() const { return fic_parser_.announcement_revision(); }
 
     /// ETI frames made so far
     int64_t eti_frame_count() const { return static_cast<int64_t>(eti_count_); }

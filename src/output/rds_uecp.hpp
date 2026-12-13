@@ -64,6 +64,10 @@ std::vector<uint8_t> uecpDabLabelFrame(const std::string& utf8);
 std::vector<uint8_t> uecpDlPlusFrame(const std::vector<std::array<uint8_t, 3>>& tags, bool item_toggle,
                                      bool item_running);
 
+// A UECP frame that sets TP and TA (MEC 0x03, EBU SPB 490 clause 3.3.5):
+// the service carries traffic announcements (TP), one is on now (TA)
+std::vector<uint8_t> uecpTrafficFrame(bool tp, bool ta);
+
 // A UECP frame with a RadioText message (MEC 0x0A) of rds_text (from
 // rdsRadioText; empty: no text); ab_flag: the A/B flag, changed with the text
 std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool ab_flag);

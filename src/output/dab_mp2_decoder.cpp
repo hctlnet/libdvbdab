@@ -81,6 +81,10 @@ void DabMp2Decoder::setMotDataGroupCallback(std::function<void(const uint8_t* da
     pad_->setMotDataGroupCallback(std::move(cb));
 }
 
+void DabMp2Decoder::setAppDataGroupCallback(uint8_t start_type, std::function<void(const uint8_t* data, size_t len)> cb) {
+    pad_->setAppDataGroupCallback(start_type, std::move(cb));
+}
+
 void DabMp2Decoder::setDLPlusCallback(
     std::function<void(const std::string& text, const std::vector<DLPlusTag>& tags)> cb) {
     pad_->setDLPlusCallback(std::move(cb));

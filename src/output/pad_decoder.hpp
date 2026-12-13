@@ -129,6 +129,13 @@ public:
     using DataGroupCallback = std::function<void(const uint8_t* data, size_t len)>;
     void setMotDataGroupCallback(DataGroupCallback cb) { mot_callback_ = std::move(cb); }
 
+    /// The MSC data groups of a user application in the X-PAD that FIG 0/13
+    /// gives the application type `start_type` (user defined: 4 to 10 or 16
+    /// to 29; the next type continues its data groups, EN 300 401 clause
+    /// 7.4.3): each complete one, as it was sent, with its CRC still to be
+    /// checked. An empty callback takes the application away.
+    void setAppDataGroupCallback(uint8_t start_type, DataGroupCallback cb);
+
     // The PAD of a frame: the F-PAD (2 bytes) and the room the X-PAD ends at:
     // its bytes are the last ones of xpad_room bytes from xpad, in reverse
     // order (DAB+: the data stream element before its F-PAD; DAB: the MPEG
@@ -152,6 +159,11 @@ public:
     size_t getCrcErrors() const { return crc_errors_; }
 
 private:
+    // The length of the X-PAD data group that starts next, from the data
+    // group length indicator (clause 7.4.5.1.1; 0: none said): of whichever
+    // application starts one next
+    size_t dg_len_next_{0};
+
     // X-PAD MOT: the data group being collected, its length from the data
     // group length indicator before it (0: none said)
     std::vector<uint8_t> mot_dg_;
@@ -159,6 +171,17 @@ private:
     bool mot_active_{false};
     DataGroupCallback mot_callback_;
     void motComplete();
+
+    // X-PAD data groups of other user applications (setAppDataGroupCallback)
+    struct AppDataGroups {
+        uint8_t type{0};             // the application type that starts them
+        std::vector<uint8_t> dg;     // the one being collected
+        size_t len{0};
+        bool active{false};
+        DataGroupCallback callback;
+    };
+    std::vector<AppDataGroups> apps_;
+    uint8_t continuation(uint8_t app_type) const;
 
     void subfield(uint8_t app_type, const uint8_t* data, size_t len);
     void dataGroup(const uint8_t* dg, size_t len);

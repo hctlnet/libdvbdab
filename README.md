@@ -160,6 +160,17 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     the RadioText; each part of a long label has the tags that are in it,
     and a tag across the cut, or one that does not fit the fields of RT+,
     is left out.
+  - Traffic announcements as TP and TA (2.12 on): a service that road
+    traffic announcements may interrupt (FIG 0/18, ETSI EN 300 401 clause
+    8.1.6.1; announcement type 1 of ETSI TS 101 756 table 14) has TP, the
+    service whose audio carries one that is on now (FIG 0/19 names its
+    subchannel) has TP and TA - the TA/TP message of UECP (MEC 0x03) with
+    the RadioText, at once when it changes. A switching that is not
+    repeated for 5 s is over (it comes at least once a second while it
+    lasts; its end may be lost). Services of the cluster of an announcement
+    that another service carries are not told (stations send their own
+    announcement as a rule, but BR, hr and SWR have clusters of several
+    services with one of them carrying it).
 
 - **EPG Support**
   - The programme information files of the binary SPI/EPG (ETSI TS 102 371,
@@ -169,6 +180,13 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     images of the carousel that are logos of the services (several sizes
     per service, PNG or JPEG); a callback gets each of them, see
     [Logos](#logos). A TS has no place for them.
+  - The programme guide in the X-PAD of an audio service (2.12 on): FIG
+    0/13 gives it an X-PAD application type (user application 7, in MSC
+    data groups; ETSI EN 300 401 clause 7.4.3), whose data groups go through
+    a MOT decoder of their own into the same programme guide, while the
+    service is started. Before, only the guide of a data service (packet
+    mode) was read. (Seen: a station that sends its service information
+    and logos this way, no schedules.)
   - Not used: other MOT objects of the carousel (the log names them at
     level debug); the XML form of SPI (there is a parser for it, nothing
     feeds it)
@@ -397,6 +415,7 @@ asked at compile time:
 | `DVBDAB_HAVE_LOGOS` | 2.6.0 | `dvbdab_streamer_set_logo_callback()` |
 | `DVBDAB_HAVE_AAC_LC_AND_LATM` | 2.11.0 | `DVBDAB_AAC_LC_AND_LATM`, `DVBDAB_OUT_AAC_LC_AND_LATM`, `DVBDAB_OUT_ADTS_AND_LATM` |
 | `DVBDAB_HAVE_RS` | 2.12.0 | the RS code of the DAB+ superframes; `rs_corrected`, `rs_failed`, `headers_repaired` of the service statistics |
+| `DVBDAB_HAVE_TRAFFIC` | 2.12.0 | TP and TA in the RDS of the services; the programme guide in the X-PAD |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 

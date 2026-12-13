@@ -131,6 +131,24 @@ bool EnsembleManager::getUtc(const StreamKey& key, int64_t& utc_ms) const {
     return it != parsers_.end() && it->second->utc_now(utc_ms);
 }
 
+bool EnsembleManager::getAnnouncements(const StreamKey& key, uint32_t& revision,
+                                       std::vector<DABAnnouncement>* list) const {
+    // ETI frames (ETI-NA, TS NI) are keyed by their PID with port 0
+    if (key.port == 0) {
+        auto it = etina_parsers_.find(static_cast<uint16_t>(key.ip));
+        if (it != etina_parsers_.end()) {
+            revision = it->second->announcement_revision();
+            if (list) *list = it->second->announcements();
+            return true;
+        }
+    }
+    auto it = parsers_.find(key);
+    if (it == parsers_.end()) return false;
+    revision = it->second->announcement_revision();
+    if (list) *list = it->second->announcements();
+    return true;
+}
+
 size_t EnsembleManager::getPartialFrames(const StreamKey& key) const {
     auto it = parsers_.find(key);
     return it == parsers_.end() ? 0 : static_cast<size_t>(it->second->partial_af_count());

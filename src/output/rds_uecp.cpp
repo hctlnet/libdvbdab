@@ -11,6 +11,7 @@ namespace {
 constexpr uint8_t UECP_STA = 0xFE;   // start of a frame
 constexpr uint8_t UECP_STP = 0xFF;   // its end
 constexpr uint8_t UECP_STUFF = 0xFD; // FD, FE, FF inside a frame: FD 00, FD 01, FD 02
+constexpr uint8_t MEC_TA_TP = 0x03;  // TA and TP
 constexpr uint8_t MEC_RT = 0x0A;     // RadioText
 constexpr uint8_t MEC_MANUFACTURER = 0x2D;  // manufacturer's specific command
 constexpr uint8_t MEC_ODA_CONF = 0x40;  // ODA configuration and short message command
@@ -108,6 +109,12 @@ static std::vector<uint8_t> uecpFrame(const std::vector<uint8_t>& msg) {
     }
     frame.push_back(UECP_STP);
     return frame;
+}
+
+std::vector<uint8_t> uecpTrafficFrame(bool tp, bool ta) {
+    // message element: MEC, data set number, programme service number (0:
+    // the current ones), TP (bit 1) and TA (bit 0)
+    return uecpFrame({MEC_TA_TP, 0x00, 0x00, static_cast<uint8_t>((tp ? 0x02 : 0) | (ta ? 0x01 : 0))});
 }
 
 std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool ab_flag) {

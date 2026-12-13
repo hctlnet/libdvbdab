@@ -99,6 +99,11 @@ public:
     /// frame: UTC in ms since 1970. false when it sent none.
     bool getUtc(const StreamKey& key, int64_t& utc_ms) const;
 
+    /// A counter that goes up with every change of the announcements on air
+    /// in the ensemble of a stream (FIG 0/19), and with list those. false:
+    /// no such stream.
+    bool getAnnouncements(const StreamKey& key, uint32_t& revision, std::vector<DABAnnouncement>* list) const;
+
     /// EDI: frames of a stream that were put together from AF packets with lost PF fragments
     size_t getPartialFrames(const StreamKey& key) const;
 

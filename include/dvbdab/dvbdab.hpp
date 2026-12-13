@@ -21,6 +21,22 @@ struct DABService {
     bool eep_protection{false}; // EEP (true) or UEP (false)
     uint8_t language{0};        // Language of its audio (FIG 0/5, TS 101 756 tables 9/10), 0 = not said
     uint8_t pty{0};             // Programme type (FIG 0/17, international code), 0 = none
+    // Announcements that may interrupt it (FIG 0/18): their types (ASu
+    // flags, TS 101 756 table 14 - bit 1 road traffic) and the clusters it
+    // is in; 0 and none = no announcements
+    uint16_t announcement_support{0};
+    std::vector<uint8_t> announcement_clusters;
+    // Its programme guide (SPI) in the X-PAD of its audio, in MSC data
+    // groups (FIG 0/13): the X-PAD application type that starts them (the
+    // next one continues them); 0 = none
+    uint8_t xpad_spi_type{0};
+};
+
+// An announcement on air (FIG 0/19)
+struct DABAnnouncement {
+    uint8_t cluster{0};         // the announcement cluster it is for (0xFF: alarm)
+    uint16_t types{0};          // its types (ASw flags, TS 101 756 table 14 - bit 1 road traffic)
+    uint8_t subchannel_id{0};   // the subchannel of the audio that carries it
 };
 
 // DAB Ensemble Information

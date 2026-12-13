@@ -219,6 +219,11 @@ typedef enum {
 #define DVBDAB_HAVE_AAC_LC_AND_LATM 1
 /* the streamer has dvbdab_streamer_set_wanted_pids() (2.2.0 on) */
 #define DVBDAB_HAVE_WANTED_PIDS 1
+/* the RDS of a service has TP (road traffic announcements may interrupt it,
+ * FIG 0/18) and TA (its audio carries one now, FIG 0/19) in the TA/TP message
+ * of UECP (MEC 0x03); the programme guide in the X-PAD of an audio service
+ * goes into the guide (2.12.0 on) */
+#define DVBDAB_HAVE_TRAFFIC 1
 /* the TS has the dynamic label of each service as RDS RadioText (stream type
  * 0x89, UECP; PID 0x1100 + subchannel ID) (2.3.0 on); a label of more than
  * 64 characters in RadioTexts that take turns, and the whole label in a

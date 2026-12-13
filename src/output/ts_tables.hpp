@@ -63,6 +63,9 @@ struct TsService {
     uint8_t pmt_version{0}; ///< Version of its PMT (the muxer counts it)
     bool eit_schedule{false};  ///< The TS has an EIT schedule for it (the muxer sets it)
     bool eit_pf{false};        ///< The TS has an EIT present/following for it (the muxer sets it)
+    uint16_t announcement_support{0};           ///< announcement types that may interrupt it (FIG 0/18 ASu)
+    std::vector<uint8_t> announcement_clusters; ///< the announcement clusters it is in
+    uint8_t xpad_spi_type{0};  ///< X-PAD application type of its programme guide (FIG 0/13), 0 = none
 };
 
 /// The PAT: every service with the PID of its PMT

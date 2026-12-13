@@ -157,6 +157,20 @@ public:
     /// A complete object of the MOT carousel of a data service (what the
     /// packet decoders of the data subchannels call; public for tests)
     void onMotObject(uint16_t transport_id, const MOTHeaderInfo& header, const uint8_t* data, size_t len);
+    /// The same from a carousel of its own (source: a packet subchannel or
+    /// the X-PAD of an audio service; transport ids are per carousel)
+    void onMotObject(uint32_t source, uint16_t transport_id, const MOTHeaderInfo& header, const uint8_t* data,
+                     size_t len);
+
+    /// The announcement types that may interrupt a service, and its
+    /// clusters (FIG 0/18): TP in its RDS for traffic announcements
+    void updateServiceAnnouncements(uint16_t sid, uint16_t support, const std::vector<uint8_t>& clusters);
+    /// The X-PAD application type of the programme guide of a service
+    /// (FIG 0/13; 0 = none): its data groups go to the programme guide
+    void updateServiceXpadSpi(uint16_t sid, uint8_t type);
+    /// The announcements on air (FIG 0/19): TA in the RDS of the service
+    /// whose audio carries a traffic announcement
+    void setAnnouncements(const std::vector<DABAnnouncement>& list);
     size_t getAudioFrameCount() const { return audio_frame_count_; }
     size_t getEpgScheduleCount() const { return epg_schedule_count_; }
     size_t getTsPacketCount() const { return muxer_.getPacketCount(); }
@@ -185,8 +199,18 @@ private:
     std::map<uint8_t, std::unique_ptr<PacketDecoder>> epg_decoders_;
     static constexpr size_t MAX_DATA_SUBCHANNELS = 8;
     std::set<uint8_t> data_subchannels_;
-    std::map<uint16_t, uint32_t> processed_files_;  // MOT transport id -> hash of the EHB file parsed
-    std::set<uint16_t> mot_objects_seen_;            // transport ids that were logged
+    std::map<uint64_t, uint32_t> processed_files_;  // carousel and MOT transport id -> hash of the EHB file parsed
+    std::set<uint64_t> mot_objects_seen_;            // carousels and transport ids that were logged
+
+    // Announcements on air, and TP/TA of the services from them
+    std::vector<DABAnnouncement> announcements_;
+    void updateTraffic();
+
+    // The programme guide in the X-PAD of an audio service: a MOT decoder
+    // per subchannel, and the application type it was attached with
+    std::map<uint8_t, std::unique_ptr<PacketDecoder>> xpad_spi_decoders_;
+    std::map<uint8_t, uint8_t> xpad_spi_attached_;
+    void attachXpadSpi(uint8_t subchannel_id);
     EhbParser ehb_parser_;
 
     // Buffer for early EPG schedules (before muxer configured) - SAME as test_custom_muxer

@@ -345,6 +345,9 @@ struct dvbdab_streamer {
 
     // Cached ensemble for get_ensemble
     DABEnsemble cached_ensemble;
+
+    // The announcements the processor has (their revision; none told yet: -1)
+    int64_t announcement_revision{-1};
 };
 
 // Add the services of the ensemble the processor does not have yet
@@ -365,6 +368,9 @@ static void add_missing_services(dvbdab_streamer* s, const DABEnsemble& ensemble
         cs.bitrate = svc.bitrate;
         cs.language = dabLanguageIso639(svc.language);
         cs.content = dabPtyToDvbContent(svc.pty, ensemble.international_table);
+        cs.announcement_support = svc.announcement_support;
+        cs.announcement_clusters = svc.announcement_clusters;
+        cs.xpad_spi_type = svc.xpad_spi_type;
         // Estimate sample rate based on codec and bitrate
         // DAB (MP2) at low bitrates typically uses 24kHz (MPEG-2 Layer II)
         // DAB+ (AAC) typically uses 48kHz or 32kHz
@@ -432,6 +438,9 @@ static void sync_processor_services(dvbdab_streamer* s, const DABEnsemble& ensem
         s->processor->updateServiceLabel(static_cast<uint16_t>(svc.sid), svc.label);
         s->processor->updateServiceInfo(static_cast<uint16_t>(svc.sid), dabLanguageIso639(svc.language),
                                         dabPtyToDvbContent(svc.pty, ensemble.international_table));
+        s->processor->updateServiceAnnouncements(static_cast<uint16_t>(svc.sid), svc.announcement_support,
+                                                 svc.announcement_clusters);
+        s->processor->updateServiceXpadSpi(static_cast<uint16_t>(svc.sid), svc.xpad_spi_type);
     }
 
     for (uint8_t subch : restart) s->processor->startService(subch);
@@ -455,6 +464,15 @@ static void process_eti_frame(dvbdab_streamer* s, const StreamKey& key, const ui
     int64_t utc_ms;
     s->stream_key = key;
     if (s->manager && s->manager->getUtc(key, utc_ms)) s->processor->setUtc(utc_ms);
+    // the announcements on air (TA in the RDS of the services), when they changed
+    uint32_t ann_revision;
+    if (s->manager && s->manager->getAnnouncements(key, ann_revision, nullptr) &&
+        static_cast<int64_t>(ann_revision) != s->announcement_revision) {
+        std::vector<DABAnnouncement> list;
+        s->manager->getAnnouncements(key, ann_revision, &list);
+        s->announcement_revision = ann_revision;
+        s->processor->setAnnouncements(list);
+    }
     // Feed to unified processor - handles audio + EPG + TS muxing; the
     // subchannels in invalid_scids did not come in this frame, those in
     // damaged_scids came with errors

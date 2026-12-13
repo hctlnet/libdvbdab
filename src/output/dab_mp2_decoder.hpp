@@ -50,6 +50,8 @@ public:
     void setDLPlusCallback(std::function<void(const std::string& text, const std::vector<DLPlusTag>& tags)> cb);
     /// The MOT data groups of the X-PAD (the slideshow), see PadDecoder
     void setMotDataGroupCallback(std::function<void(const uint8_t* data, size_t len)> cb);
+    /// The data groups of another user application of the X-PAD, see PadDecoder
+    void setAppDataGroupCallback(uint8_t start_type, std::function<void(const uint8_t* data, size_t len)> cb);
 
     // Feed subchannel frame data (24ms worth)
     // Returns number of MP2 frames extracted
