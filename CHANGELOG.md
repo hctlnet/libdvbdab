@@ -3,6 +3,16 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## Unreleased
+
+Deprecated
+- The manufacturer's commands `dl` 0x01 (the label) and 0x02 (the pieces of
+  a slide) in the RDS stream of a service. A later version no longer sends
+  them, and each slide then goes out once instead of twice. A receiver reads
+  the label from the DAB dynamic label message (MEC 0xAA) with its DL Plus
+  tags (MEC 0x48) and takes the slides from the slideshow of RDS2 (MEC 0x55,
+  0x51, 0x56), which 2.10.0 sends.
+
 ## 2.10.0
 
 Output
