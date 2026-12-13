@@ -3,6 +3,13 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## Unreleased
+
+Output
+- A short PES with the PCR in its only TS packet (after a gap in the audio)
+  had 0xFF bytes in the payload after it; they are stuffing in the
+  adaptation field now.
+
 ## 2.11.0
 
 Output
