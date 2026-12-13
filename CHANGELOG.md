@@ -6,9 +6,22 @@ tags of the repository.
 ## Unreleased
 
 Output
+- Transcoding: after lost AUs, or one that did not decode, the decoder of
+  the transcoder starts anew. It decoded on, and SBR and PS, which code
+  their envelopes as differences to the frame before, made the first AUs
+  after a gap many times louder than full scale: a stream with losses had
+  loud bursts (with faad2 up to 32 dB, with FFmpeg up to 68 dB above full
+  scale). The time line stays: what the decoder held back is silence.
 - A short PES with the PCR in its only TS packet (after a gap in the audio)
   had 0xFF bytes in the payload after it; they are stuffing in the
   adaptation field now.
+
+Build
+- `DVBDAB_AAC_DECODER`: the decoder of DAB+ for transcoding - `FFMPEG`, the
+  AAC decoder of libavcodec 63 (FFmpeg 9) or later, which does HE-AAC with
+  960-sample frames; `FAAD2`; `AUTO` (the default) takes FFmpeg when the
+  libavcodec found is 63 or later, else faad2. On two DAB+ services the two
+  decoders give the same level, SBR band and stereo.
 
 ## 2.11.0
 

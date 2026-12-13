@@ -1,15 +1,19 @@
-// DAB+ audio decoded (faad2) and encoded again as AAC-LC in ADTS (libavcodec)
+// DAB+ audio decoded (faad2, or the AAC decoder of FFmpeg 9 and later) and
+// encoded again as AAC-LC in ADTS (libavcodec)
 
 #include "aac_transcoder.hpp"
 #include "../logging.h"
 
 #ifdef DVBDAB_WITH_TRANSCODE
+#ifdef DVBDAB_DECODER_FAAD2
 #include <neaacdec.h>
+#endif
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavcodec/version.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/mem.h>
 }
 #include <algorithm>
 #include <array>
@@ -52,10 +56,22 @@ struct AacTranscoder::Impl {
     Output out;
     DabPlusParams params{};
     bool open = false;
+#ifdef DVBDAB_DECODER_FAAD2
     NeAACDecHandle dec = nullptr;
+#else
+    AVCodecContext* dec = nullptr;  // the AAC decoder of FFmpeg (960-sample HE-AAC from 9.0 on)
+    AVFrame* dframe = nullptr;
+    AVPacket* dpkt = nullptr;
+    bool other_format = false;      // told once
+#endif
     AVCodecContext* enc = nullptr;
     AVFrame* frame = nullptr;
     AVPacket* pkt = nullptr;
+    std::array<uint8_t, 8> asc{};   // the AudioSpecificConfig the decoder was opened with
+    int asc_len = 0;
+    int expect_channels = 0;
+    bool fresh = true;              // nothing decoded since the decoder was opened
+    bool failed = false;            // the last AU did not decode
     int rate = 0;                   // output sampling rate
     int channels = 0;               // output channels
     int au_samples = 0;             // samples (per channel) of an AU at the output rate
@@ -68,8 +84,9 @@ struct AacTranscoder::Impl {
     ~Impl() { close(); }
 
     void close() {
-        if (dec) NeAACDecClose(dec);
-        dec = nullptr;
+        close_decoder();
+        fresh = true;
+        failed = false;
         if (enc) avcodec_free_context(&enc);
         av_frame_free(&frame);
         av_packet_free(&pkt);
@@ -84,7 +101,19 @@ struct AacTranscoder::Impl {
     }
 
     bool start(const DabPlusParams& p);
+    bool open_decoder(const uint8_t* asc, int asc_len, int out_rate, int core_rate, int expect_channels);
+    void close_decoder();
+    // the decoder anew, after AUs were lost or one did not decode: SBR and PS
+    // code their envelopes as a difference to the frame before (and the
+    // transform overlaps it), so an AU after a gap decoded on the state of
+    // the frame before the gap gives levels far beyond full scale. What the
+    // decoder held back becomes silence of its length
+    bool restart_decoder();
+    int out_rate_ = 0, core_rate_ = 0;
+    // one AU (without its ADTS header): its PCM into the FIFO; false = it did not decode
+    bool decode(const uint8_t* au, size_t len);
     void push_pcm(const float* pcm, size_t frames, int ch);
+    void push_planar(const float* const* pcm, size_t frames, int ch);
     void push_silence(int64_t frames);
     void encode_ready();
     void emit();
@@ -100,8 +129,8 @@ bool AacTranscoder::Impl::start(const DabPlusParams& p) {
     bool ps = p.sbr_flag && p.ps_flag;
     int core_channels = (p.aac_channel_mode && !ps) ? 2 : 1;
 
-    uint8_t asc[8] = {0};
-    Bits b{asc};
+    uint8_t cfg[8] = {0};
+    Bits b{cfg};
     b.put(2, 5);                        // audioObjectType: AAC LC
     b.put(sfi_of(core_rate), 4);
     b.put(core_channels, 4);
@@ -119,21 +148,15 @@ bool AacTranscoder::Impl::start(const DabPlusParams& p) {
         }
     }
 
-    dec = NeAACDecOpen();
-    NeAACDecConfigurationPtr conf = NeAACDecGetCurrentConfiguration(dec);
-    conf->outputFormat = FAAD_FMT_FLOAT;
-    conf->downMatrix = 0;
-    NeAACDecSetConfiguration(dec, conf);
-    unsigned long r = 0;
-    unsigned char ch = 0;
-    if (NeAACDecInit2(dec, asc, (b.n + 7) / 8, &r, &ch) < 0 || r == 0 || ch == 0 || ch > 2) {
-        LOG_WARN(DABPLUS, "transcoder: faad2 does not take the subchannel (rate " << r
-                 << ", channels " << (int)ch << ")");
+    asc_len = (b.n + 7) / 8;
+    std::copy(cfg, cfg + asc_len, asc.begin());
+    expect_channels = (p.aac_channel_mode || ps) ? 2 : 1;
+    out_rate_ = out_rate;
+    core_rate_ = core_rate;
+    if (!open_decoder(cfg, asc_len, out_rate, core_rate, expect_channels)) {
         close();
         return false;
     }
-    rate = static_cast<int>(r);
-    channels = ch;
     au_samples = 960 * rate / core_rate;
 
     const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
@@ -181,6 +204,134 @@ bool AacTranscoder::Impl::start(const DabPlusParams& p) {
     LOG_DEBUG(DABPLUS, "transcoder: " << rate << " Hz, " << channels << " channels, "
               << au_samples << " samples per AU, AAC-LC " << kbps << " kbit/s");
     return true;
+}
+
+#ifdef DVBDAB_DECODER_FAAD2
+
+// faad2 with the AudioSpecificConfig: it says the output rate and channels
+bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int, int, int) {
+    dec = NeAACDecOpen();
+    NeAACDecConfigurationPtr conf = NeAACDecGetCurrentConfiguration(dec);
+    conf->outputFormat = FAAD_FMT_FLOAT;
+    conf->downMatrix = 0;
+    NeAACDecSetConfiguration(dec, conf);
+    unsigned long r = 0;
+    unsigned char ch = 0;
+    if (NeAACDecInit2(dec, const_cast<uint8_t*>(asc), static_cast<unsigned long>(asc_len), &r, &ch) < 0 ||
+        r == 0 || ch == 0 || ch > 2) {
+        LOG_WARN(DABPLUS, "transcoder: faad2 does not take the subchannel (rate " << r
+                 << ", channels " << (int)ch << ")");
+        return false;
+    }
+    rate = static_cast<int>(r);
+    channels = ch;
+    return true;
+}
+
+void AacTranscoder::Impl::close_decoder() {
+    if (dec) NeAACDecClose(dec);
+    dec = nullptr;
+}
+
+bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
+    fresh = false;
+    NeAACDecFrameInfo fi;
+    void* pcm = NeAACDecDecode(dec, &fi, const_cast<uint8_t*>(au), static_cast<unsigned long>(len));
+    if (fi.error || (fi.samples && !pcm)) return false;
+    if (fi.samples > 0 && fi.channels > 0)
+        push_pcm(static_cast<const float*>(pcm), fi.samples / fi.channels, fi.channels);
+    return true;
+}
+
+#else
+
+// the AAC decoder of FFmpeg with the AudioSpecificConfig as its extradata (as a
+// container gives it): 960-sample frames with SBR and PS from FFmpeg 9.0 on
+// (the build asks for libavcodec 63). It puts out what the configuration says
+// - the output rate, stereo for PS - which the encoder is opened for
+bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int out_rate, int, int expect_channels) {
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    if (!codec || !(dec = avcodec_alloc_context3(codec))) {
+        LOG_WARN(DABPLUS, "transcoder: no AAC decoder in libavcodec");
+        return false;
+    }
+    dec->extradata = static_cast<uint8_t*>(av_mallocz(static_cast<size_t>(asc_len) + AV_INPUT_BUFFER_PADDING_SIZE));
+    if (!dec->extradata) return false;
+    std::copy(asc, asc + asc_len, dec->extradata);
+    dec->extradata_size = asc_len;
+    dec->request_sample_fmt = AV_SAMPLE_FMT_FLTP;
+    dec->thread_count = 1;
+    if (avcodec_open2(dec, codec, nullptr) < 0) {
+        LOG_WARN(DABPLUS, "transcoder: the AAC decoder does not take the subchannel");
+        return false;
+    }
+    dframe = av_frame_alloc();
+    dpkt = av_packet_alloc();
+    if (!dframe || !dpkt) return false;
+    rate = out_rate;
+    channels = expect_channels;
+    return true;
+}
+
+void AacTranscoder::Impl::close_decoder() {
+    if (dec) avcodec_free_context(&dec);
+    av_frame_free(&dframe);
+    av_packet_free(&dpkt);
+}
+
+bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
+    fresh = false;
+    if (av_new_packet(dpkt, static_cast<int>(len)) < 0) return false;
+    std::copy(au, au + len, dpkt->data);
+    int r = avcodec_send_packet(dec, dpkt);
+    av_packet_unref(dpkt);
+    if (r < 0) return false;
+    // (an AU that gives no frame yet is not an error: as with faad2, the
+    // decoder may put it out later)
+    while (avcodec_receive_frame(dec, dframe) == 0) {
+        int ch = dframe->ch_layout.nb_channels;
+        if (dframe->format == AV_SAMPLE_FMT_FLTP && ch > 0 && dframe->sample_rate == rate) {
+            push_planar(reinterpret_cast<const float* const*>(dframe->extended_data),
+                        static_cast<size_t>(dframe->nb_samples), ch);
+        } else {
+            // another rate or format than the encoder was opened for (an
+            // FFmpeg that does not do SBR with 960 samples): silence instead
+            if (!other_format) {
+                LOG_WARN(DABPLUS, "transcoder: the AAC decoder puts out " << dframe->sample_rate << " Hz, "
+                         << ch << " channels, format " << dframe->format << " - not " << rate
+                         << " Hz: silence");
+                other_format = true;
+            }
+            push_silence(au_samples);
+        }
+        av_frame_unref(dframe);
+    }
+    return true;
+}
+
+#endif
+
+bool AacTranscoder::Impl::restart_decoder() {
+#ifdef DVBDAB_DECODER_FAAD2
+    // faad2 puts an AU out with the next one: it holds the last AU it took
+    bool held = !fresh;
+#else
+    // FFmpeg puts each AU out at once (its delay is inside the frame)
+    bool held = false;
+#endif
+    close_decoder();
+    fresh = true;
+    if (!open_decoder(asc.data(), asc_len, out_rate_, core_rate_, expect_channels)) return false;
+    if (held) push_silence(au_samples);
+    return true;
+}
+
+void AacTranscoder::Impl::push_planar(const float* const* pcm, size_t frames, int ch) {
+    for (int c = 0; c < channels; c++) {
+        auto& f = fifo[c];
+        const float* in = pcm[std::min(c, ch - 1)];
+        f.insert(f.end(), in, in + frames);
+    }
 }
 
 void AacTranscoder::Impl::push_pcm(const float* pcm, size_t frames, int ch) {
@@ -254,6 +405,12 @@ bool AacTranscoder::available() {
             LOG_ERROR(TRANSCODE, "the libavcodec that is linked has no AAC encoder: no transcoding");
             return false;
         }
+#ifndef DVBDAB_DECODER_FAAD2
+        if (!avcodec_find_decoder(AV_CODEC_ID_AAC)) {
+            LOG_ERROR(TRANSCODE, "the libavcodec that is linked has no AAC decoder: no transcoding");
+            return false;
+        }
+#endif
         return true;
     }();
     return ok;
@@ -266,8 +423,7 @@ void AacTranscoder::feed(const uint8_t* adts, size_t len, int64_t au_slot, const
     size_t hl = (adts[1] & 1) ? 7 : 9;
     if (len <= hl) return;
 
-    // the AUs lost before it: silence of their length (after what the
-    // decoder still has: faad2 puts out an AU one later); a long gap, or one
+    // the AUs lost before it: silence of their length; a long gap, or one
     // backwards, starts the time line anew
     int64_t lost = 0;
     if (m.next_slot < 0 || au_slot < m.next_slot || au_slot - m.next_slot > MAX_GAP_AUS) {
@@ -278,22 +434,26 @@ void AacTranscoder::feed(const uint8_t* adts, size_t len, int64_t au_slot, const
     }
     m.next_slot = au_slot + 1;
 
-    NeAACDecFrameInfo fi;
-    void* pcm = NeAACDecDecode(m.dec, &fi, const_cast<uint8_t*>(adts + hl), len - hl);
-    if (fi.error || (fi.samples && !pcm)) {
-        decode_errors_++;
-        m.push_silence(m.au_samples);
-    } else if (fi.samples > 0 && fi.channels > 0) {
-        m.push_pcm(static_cast<const float*>(pcm), fi.samples / fi.channels, fi.channels);
+    // after a gap, or an AU that did not decode, the decoder starts anew (see
+    // restart_decoder); the silence of the lost AUs comes before this one
+    if ((lost > 0 || m.failed) && !m.restart_decoder()) {
+        m.close();
+        return;
     }
+    m.failed = false;
     if (lost > 0) {
         silent_aus_ += lost;
         m.push_silence(lost * m.au_samples);
     }
+    if (!m.decode(adts + hl, len - hl)) {
+        decode_errors_++;
+        m.push_silence(m.au_samples);
+        m.failed = true;
+    }
     m.encode_ready();
 }
 
-#else  // without faad2 and libavcodec
+#else  // without transcoding (no decoder, or no libavcodec)
 
 struct AacTranscoder::Impl {};
 

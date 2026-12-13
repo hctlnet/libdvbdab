@@ -202,12 +202,13 @@ typedef enum {
 #define DVBDAB_AAC_ADTS       0
 /* the AUs as they came, in LATM/LOAS (stream type 0x11) with the
  * AudioSpecificConfig of the subchannel: 960 samples per AU, PTS in real
- * time; few decoders do SBR with 960 (FFmpeg does not: no SBR, 24 kHz) */
+ * time; few decoders do SBR with 960 (FFmpeg before 9.0 does not: no SBR,
+ * 24 kHz) */
 #define DVBDAB_AAC_LATM       1
-/* decoded (faad2, 960 with SBR/PS) and encoded again as AAC-LC with 1024
- * samples per frame in ADTS (libavcodec): plays right with any decoder; lost
- * AUs become silence of their length. Only if dvbdab_aac_transcode() says
- * so, else ADTS */
+/* decoded (FFmpeg 9 or faad2, 960 with SBR/PS) and encoded again as AAC-LC
+ * with 1024 samples per frame in ADTS (libavcodec): plays right with any
+ * decoder; lost AUs become silence of their length. Only if
+ * dvbdab_aac_transcode() says so, else ADTS */
 #define DVBDAB_AAC_TRANSCODE  2
 /* as DVBDAB_AAC_TRANSCODE, and the AUs as they came (as DVBDAB_AAC_LATM) on
  * a second audio PID of the service (0x1200 + subchannel ID, stream type
@@ -282,8 +283,9 @@ typedef struct {
 } dvbdab_streamer_config_t;
 
 /* Whether the library can transcode DAB+ audio (DVBDAB_AAC_TRANSCODE): it
- * was built with faad2 and libavcodec, and the libavcodec that is linked
- * is of the major version it was built with and has an AAC encoder; 1 yes,
+ * was built with a decoder for it (FFmpeg 9 or faad2) and libavcodec, and the
+ * libavcodec that is linked is of the major version it was built with and has
+ * an AAC encoder (and decoder, when that is the decoder); 1 yes,
  * 0 no. A streamer asked for it all the same puts out ADTS and logs a
  * warning. */
 int dvbdab_aac_transcode(void);
