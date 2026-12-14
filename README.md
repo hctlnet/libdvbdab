@@ -439,6 +439,10 @@ packet mode decoder - and each fuzz harness over its seeds. Fuzzing itself:
 [fuzz/README.md](fuzz/README.md). The other programs in `tests/` print what
 they find in a capture; captures are not in the repository.
 
+The ensembles libdvbdab was tested with, by satellite and from the air, and
+how each is carried (EDI in MPE or GSE, ETI-NA, TS NI):
+[docs/tested-muxes.md](docs/tested-muxes.md).
+
 ## Standalone Tools
 
 `edi_info` and `edi_extract` (sources in `tools/`, with an EDI parser of
