@@ -16,6 +16,9 @@ and made the transport stream of its services, and the scan read its tables
   of services the scan found.
 - Frequencies and symbol rates of the satellites are those a TBS 6909X with
   the Neumo driver locked on, rounded.
+- The streams of other kinds that tvh-decap was tested with (DVB-NIP, TS in
+  UDP, TS piped in a PID, T2-MI, MicroMPX, audio in RTP) are listed in
+  [tvh-decap docs/tested-streams.md](https://github.com/hctlnet/tvh-decap/blob/main/docs/tested-streams.md).
 
 ## How the ensembles are carried
 
