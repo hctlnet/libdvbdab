@@ -141,6 +141,7 @@ void DabStreamProcessor::addService(const TsService& service) {
     services_.push_back(svc);
     subch_to_sid_[svc.subchannel_id] = svc.sid;
     muxer_.addService(svc);
+    muxer_.setProgrammeType(svc.sid, svc.rds_pty);
     updateTraffic();
     // its logos, when they came before it
     std::set<std::string> urls;
@@ -532,6 +533,13 @@ void DabStreamProcessor::updateTraffic() {
         if (ta) other.clear();   // (it carries one itself)
         muxer_.setOtherTraffic(svc.sid, other);
     }
+}
+
+void DabStreamProcessor::updateServicePty(uint16_t sid, uint8_t pty) {
+    for (auto& s : services_) {
+        if (s.sid == sid) s.rds_pty = pty;
+    }
+    muxer_.setProgrammeType(sid, pty);
 }
 
 void DabStreamProcessor::updateServiceXpadSpi(uint16_t sid, uint8_t type) {

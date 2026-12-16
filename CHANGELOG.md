@@ -3,6 +3,16 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## Unreleased
+
+Output
+- The RDS of a service has its programme type (FIG 0/17) in the PTY message
+  of UECP (MEC 0x07), with the RadioText and at once when it changes: the
+  static type of the service, else the dynamic one, and only with the RDS
+  table of FIG 0/9 (international table 1), whose codes are those of RDS
+  (IEC 62106-2 annex D). A receiver shows it like the PTY of an FM station
+  (TVF, Kodi). `DVBDAB_HAVE_PTY`.
+
 ## 2.12.0
 
 Input

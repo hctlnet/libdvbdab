@@ -371,6 +371,7 @@ static void add_missing_services(dvbdab_streamer* s, const DABEnsemble& ensemble
         cs.announcement_support = svc.announcement_support;
         cs.announcement_clusters = svc.announcement_clusters;
         cs.xpad_spi_type = svc.xpad_spi_type;
+        cs.rds_pty = rdsPty(svc.pty, ensemble.international_table);
         // Estimate sample rate based on codec and bitrate
         // DAB (MP2) at low bitrates typically uses 24kHz (MPEG-2 Layer II)
         // DAB+ (AAC) typically uses 48kHz or 32kHz
@@ -441,6 +442,7 @@ static void sync_processor_services(dvbdab_streamer* s, const DABEnsemble& ensem
         s->processor->updateServiceAnnouncements(static_cast<uint16_t>(svc.sid), svc.announcement_support,
                                                  svc.announcement_clusters);
         s->processor->updateServiceXpadSpi(static_cast<uint16_t>(svc.sid), svc.xpad_spi_type);
+        s->processor->updateServicePty(static_cast<uint16_t>(svc.sid), rdsPty(svc.pty, ensemble.international_table));
     }
 
     for (uint8_t subch : restart) s->processor->startService(subch);

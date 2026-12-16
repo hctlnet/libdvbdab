@@ -168,6 +168,8 @@ public:
     /// The X-PAD application type of the programme guide of a service
     /// (FIG 0/13; 0 = none): its data groups go to the programme guide
     void updateServiceXpadSpi(uint16_t sid, uint8_t type);
+    /// Its programme type as RDS has it (0 = none), into its RDS
+    void updateServicePty(uint16_t sid, uint8_t pty);
     /// The announcements on air (FIG 0/19): TA in the RDS of the service
     /// whose audio carries a traffic announcement
     void setAnnouncements(const std::vector<DABAnnouncement>& list);

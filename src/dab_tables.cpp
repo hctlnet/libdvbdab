@@ -99,6 +99,10 @@ const char* dabLanguageIso639(uint8_t language) {
     return "";
 }
 
+uint8_t rdsPty(uint8_t pty, uint8_t international_table) {
+    return international_table == 0x01 && pty < 32 ? pty : 0;
+}
+
 uint8_t dabPtyToDvbContent(uint8_t pty, uint8_t international_table) {
     if (international_table != 0x01 || pty >= 30) return 0;
     return PTY_CONTENT[pty];

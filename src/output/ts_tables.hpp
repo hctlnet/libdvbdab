@@ -66,6 +66,7 @@ struct TsService {
     uint16_t announcement_support{0};           ///< announcement types that may interrupt it (FIG 0/18 ASu)
     std::vector<uint8_t> announcement_clusters; ///< the announcement clusters it is in
     uint8_t xpad_spi_type{0};  ///< X-PAD application type of its programme guide (FIG 0/13), 0 = none
+    uint8_t rds_pty{0};        ///< its programme type as RDS has it (FIG 0/17 with the RDS table), 0 = none
 };
 
 /// The PAT: every service with the PID of its PMT

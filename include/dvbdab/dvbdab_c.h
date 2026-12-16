@@ -224,6 +224,9 @@ typedef enum {
  * of UECP (MEC 0x03); the programme guide in the X-PAD of an audio service
  * goes into the guide (2.12.0 on) */
 #define DVBDAB_HAVE_TRAFFIC 1
+/* the RDS of a service has its programme type (FIG 0/17, with the RDS table)
+ * in the PTY message of UECP (MEC 0x07) (2.13.0 on) */
+#define DVBDAB_HAVE_PTY 1
 /* the TS has the dynamic label of each service as RDS RadioText (stream type
  * 0x89, UECP; PID 0x1100 + subchannel ID) (2.3.0 on); a label of more than
  * 64 characters in RadioTexts that take turns, and the whole label in a

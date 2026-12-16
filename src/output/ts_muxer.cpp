@@ -246,6 +246,17 @@ void TsMuxer::setTraffic(uint16_t sid, bool tp, bool ta) {
     rt.sent_pts = -1;
 }
 
+void TsMuxer::setProgrammeType(uint16_t sid, uint8_t pty) {
+    // (a service that never had one goes on without the frame)
+    auto it = radio_text_.find(sid);
+    if (!pty && (it == radio_text_.end() || it->second.pty_frame.empty())) return;
+    auto& rt = radio_text_[sid];
+    if (!rt.pty_frame.empty() && rt.pty == pty) return;
+    rt.pty = pty;
+    rt.pty_frame = uecpPtyFrame(pty);
+    rt.sent_pts = -1;
+}
+
 void TsMuxer::setOtherTraffic(uint16_t sid, const std::set<uint16_t>& on) {
     auto it = radio_text_.find(sid);
     if (on.empty() && (it == radio_text_.end() || it->second.other_traffic.empty())) return;
@@ -282,6 +293,7 @@ void TsMuxer::outputRadioTexts(int64_t pts) {
         // need not be on one time line); when to send goes by the tick
         auto own = last_audio_pts_.find(sid);
         std::vector<uint8_t> frames = rt.traffic_frame;
+        frames.insert(frames.end(), rt.pty_frame.begin(), rt.pty_frame.end());
         for (auto o = rt.other_traffic.begin(); o != rt.other_traffic.end();) {
             std::vector<uint8_t> f = uecpEonTrafficFrame(sid, o->first, true, o->second);
             frames.insert(frames.end(), f.begin(), f.end());
