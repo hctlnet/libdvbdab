@@ -176,6 +176,10 @@ public:
     /// at once when they change.
     void setTraffic(uint16_t sid, bool tp, bool ta);
 
+    /// The programme type of a service as RDS has it (UECP PTY, the RDS
+    /// table, 0 = none): with its RadioText, at once when it changes.
+    void setProgrammeType(uint16_t sid, uint8_t pty);
+
     /// The services whose traffic announcement on now may interrupt this
     /// one (EON: the RDS group 14B with their PI and TA(ON), see
     /// uecpEonTrafficFrame): with the RadioText while it lasts, at once when
@@ -315,6 +319,8 @@ private:
         std::vector<uint8_t> dab_frames;  // the whole label and its DL Plus tags, as UECP has them for DAB
         std::vector<uint8_t> traffic_frame;  // TP and TA, once it had one of them
         uint8_t traffic{0};                  // TP (bit 1) and TA (bit 0) in it
+        std::vector<uint8_t> pty_frame;      // the programme type, once it had one
+        uint8_t pty{0};
         // the other services with an announcement for it: PI(ON) -> on now
         // (an ended one goes out once more, off)
         std::map<uint16_t, bool> other_traffic;

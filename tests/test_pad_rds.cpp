@@ -8,6 +8,7 @@
 #include "../src/output/ts_muxer.hpp"
 #include "../src/parsers/packet_decoder.hpp"
 #include "../src/utils/crc_utils.hpp"
+#include "../src/dab_tables.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -361,6 +362,23 @@ int main() {
         mark = ts.size();
         run(90000 + 1200 * 2160);
         check(at(eon_off, mark) == ts.size() && at(eon_on, mark) == ts.size(), "and then no group 14B any more");
+
+        // the programme type (UECP MEC 0x07 in a frame of its own: length 4, element, DSN, PSN, the type)
+        const Bytes pop = {0x00, 0x04, 0x07, 0x00, 0x00, 0x0A}, news = {0x00, 0x04, 0x07, 0x00, 0x00, 0x01};
+        check(at(pop, 0) == ts.size() && at(news, 0) == ts.size(), "PTY: no frame for a service that has none");
+        mark = ts.size();
+        mux.setProgrammeType(0x1000, 10);
+        mux.tick(90000 + 1201 * 2160);
+        check(at(pop, mark) < ts.size(), "PTY: at once, with the RadioText");
+        mark = ts.size();
+        run(90000 + 1400 * 2160);
+        check(at(pop, mark) < ts.size(), "and again with the RadioText");
+        mark = ts.size();
+        mux.setProgrammeType(0x1000, 1);
+        mux.tick(90000 + 1401 * 2160);
+        check(at(news, mark) < ts.size() && at(pop, mark) == ts.size(), "another programme type at once, in its place");
+        check(rdsPty(10, 0x01) == 10 && rdsPty(10, 0x02) == 0 && rdsPty(10, 0) == 0,
+              "PTY of DAB to RDS: with the RDS table only");
     }
 
     {

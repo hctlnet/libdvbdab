@@ -12,6 +12,7 @@ constexpr uint8_t UECP_STA = 0xFE;   // start of a frame
 constexpr uint8_t UECP_STP = 0xFF;   // its end
 constexpr uint8_t UECP_STUFF = 0xFD; // FD, FE, FF inside a frame: FD 00, FD 01, FD 02
 constexpr uint8_t MEC_TA_TP = 0x03;  // TA and TP
+constexpr uint8_t MEC_PTY = 0x07;    // programme type
 constexpr uint8_t MEC_FREE_FORMAT = 0x24;  // free-format group
 constexpr uint8_t MEC_RT = 0x0A;     // RadioText
 constexpr uint8_t MEC_MANUFACTURER = 0x2D;  // manufacturer's specific command
@@ -110,6 +111,11 @@ static std::vector<uint8_t> uecpFrame(const std::vector<uint8_t>& msg) {
     }
     frame.push_back(UECP_STP);
     return frame;
+}
+
+std::vector<uint8_t> uecpPtyFrame(uint8_t pty) {
+    // message element: MEC, data set number, programme service number, the type
+    return uecpFrame({MEC_PTY, 0x00, 0x00, static_cast<uint8_t>(pty & 0x1F)});
 }
 
 std::vector<uint8_t> uecpTrafficFrame(bool tp, bool ta) {

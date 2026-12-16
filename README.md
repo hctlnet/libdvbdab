@@ -176,6 +176,11 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     announcement lasts and once with TA(ON) off at its end (2.12 on). A
     receiver can switch to the carrier for it, as a car radio does; Kodi
     passes the group by.
+  - The programme type of a service (FIG 0/17) as RDS PTY, the PTY message
+    of UECP (MEC 0x07), with the RadioText and at once when it changes
+    (2.13 on): the static type of the service, else the dynamic one; only
+    with the RDS table (FIG 0/9 international table 1), whose codes are those
+    of RDS (IEC 62106-2 annex D).
 
 - **EPG Support**
   - The programme information files of the binary SPI/EPG (ETSI TS 102 371,
@@ -421,6 +426,7 @@ asked at compile time:
 | `DVBDAB_HAVE_AAC_LC_AND_LATM` | 2.11.0 | `DVBDAB_AAC_LC_AND_LATM`, `DVBDAB_OUT_AAC_LC_AND_LATM`, `DVBDAB_OUT_ADTS_AND_LATM` |
 | `DVBDAB_HAVE_RS` | 2.12.0 | the RS code of the DAB+ superframes; `rs_corrected`, `rs_failed`, `headers_repaired` of the service statistics |
 | `DVBDAB_HAVE_TRAFFIC` | 2.12.0 | TP and TA in the RDS of the services; the programme guide in the X-PAD |
+| `DVBDAB_HAVE_PTY` | 2.13.0 | the programme type in the RDS of the services |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 

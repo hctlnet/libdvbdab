@@ -25,6 +25,11 @@ std::string iso639ForDvb(const std::string& language);
 /// others give 0.
 uint8_t dabPtyToDvbContent(uint8_t pty, uint8_t international_table);
 
+// The programme type of FIG 0/17 as RDS has it: its code with the RDS table
+// (FIG 0/9 international table 0x01, IEC 62106-2 annex D, the one of DAB in
+// Europe); 0 = none, or another table (RBDS)
+uint8_t rdsPty(uint8_t pty, uint8_t international_table);
+
 /// What a DVB AAC_descriptor (EN 300 468 annex H) says of DAB+ audio put
 /// out as it is: profile_and_level (ISO/IEC 14496-3 table 1.14) and
 /// AAC_type (the component types of stream_content 6)

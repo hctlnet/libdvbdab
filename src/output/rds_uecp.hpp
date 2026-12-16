@@ -68,6 +68,10 @@ std::vector<uint8_t> uecpDlPlusFrame(const std::vector<std::array<uint8_t, 3>>& 
 // the service carries traffic announcements (TP), one is on now (TA)
 std::vector<uint8_t> uecpTrafficFrame(bool tp, bool ta);
 
+// A UECP frame that sets the programme type (PTY, MEC 0x07, EBU SPB 490
+// clause 3.3.6): the code of the RDS table (IEC 62106-2 annex D), 0-31
+std::vector<uint8_t> uecpPtyFrame(uint8_t pty);
+
 // A UECP frame with an RDS group 14B (EON: TP and TA of another network,
 // IEC 62106-2 clause 6.2.11) as a free-format group (MEC 0x24, sent once):
 // the station pi_tn tells that the one with pi_on has traffic
