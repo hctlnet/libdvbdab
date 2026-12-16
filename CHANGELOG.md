@@ -3,7 +3,7 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
-## Unreleased
+## 2.13.0
 
 Output
 - The RDS of a service has its programme type (FIG 0/17) in the PTY message
