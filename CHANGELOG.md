@@ -3,6 +3,11 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## Unreleased
+
+API
+- C API: `dvbdab_streamer_get_ensemble()` sets `is_tsni`.
+
 ## 2.13.0
 
 Output

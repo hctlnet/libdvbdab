@@ -35,10 +35,24 @@ static void copy_label(char *dst, const std::string &src)
 }
 
 /* What the FIC says about a service and its ensemble into the C structures */
-static void copy_service_info(dvbdab_service_t &out, uint8_t language, uint8_t pty)
+template <typename Services>
+static bool fill_services(dvbdab_ensemble_t &out, const Services &services)
 {
-    snprintf(out.language, sizeof(out.language), "%s", dabLanguageIso639(language));
-    out.pty = pty;
+    out.service_count = 0;
+    if (services.empty()) return true;
+    out.services = static_cast<dvbdab_service_t*>(calloc(services.size(), sizeof(dvbdab_service_t)));
+    if (!out.services) return false;
+    for (const auto &svc : services) {
+        auto &to = out.services[out.service_count++];
+        to.sid = svc.sid;
+        copy_label(to.label, svc.label);
+        to.bitrate = svc.bitrate;
+        to.subchannel_id = svc.subchannel_id;
+        to.dabplus = svc.dabplus ? 1 : 0;
+        snprintf(to.language, sizeof(to.language), "%s", dabLanguageIso639(svc.language));
+        to.pty = svc.pty;
+    }
+    return true;
 }
 
 static void copy_ensemble_info(dvbdab_ensemble_t &out, const DABEnsemble &ens)
@@ -129,7 +143,6 @@ dvbdab_results_t *dvbdab_scanner_get_results(dvbdab_scanner_t *scanner)
             out.source_ip = ens.ip;
             out.source_port = ens.port;
             out.source_pid = ens.pid;
-            out.service_count = static_cast<int>(ens.services.size());
 
             // Source type flags
             out.is_etina = ens.is_etina ? 1 : 0;
@@ -140,26 +153,7 @@ dvbdab_results_t *dvbdab_scanner_get_results(dvbdab_scanner_t *scanner)
                 out.etina_inverted = ens.etina_info.inverted ? 1 : 0;
             }
 
-            if (out.service_count > 0) {
-                out.services = static_cast<dvbdab_service_t*>(
-                    calloc(out.service_count, sizeof(dvbdab_service_t)));
-                if (!out.services) {
-                    out.service_count = 0;
-                    continue;
-                }
-
-                for (int j = 0; j < out.service_count; j++) {
-                    const auto& svc = ens.services[j];
-                    auto& svc_out = out.services[j];
-
-                    svc_out.sid = svc.sid;
-                    copy_label(svc_out.label, svc.label);
-                    svc_out.bitrate = svc.bitrate;
-                    svc_out.subchannel_id = svc.subchannel_id;
-                    svc_out.dabplus = svc.dabplus ? 1 : 0;
-                    copy_service_info(svc_out, svc.language, svc.pty);
-                }
-            }
+            fill_services(out, ens.services);
         }
     }
 
@@ -481,6 +475,35 @@ static void process_eti_frame(dvbdab_streamer* s, const StreamKey& key, const ui
     s->processor->feedEtiFrame(eti_ni, len, invalid_scids, damaged_scids);
 }
 
+// The manager of a streamer, and what it tells of its ensemble (key)
+static void wire_manager(dvbdab_streamer* s, const StreamKey& ours) {
+    s->manager = std::make_unique<EnsembleManager>();
+    s->manager->setBasicReadyCallback([s, ours](const StreamKey& key, const DABEnsemble& ens) {
+        if (!(key == ours)) return;
+        s->cached_ensemble = ens;
+        s->basic_ready = true;
+        if (s->processor) {
+            setup_processor_from_ensemble(s, ens);
+            auto_start_services_if_ready(s);
+        }
+    });
+    s->manager->setCompleteCallback([s, ours](const StreamKey& key, const DABEnsemble& ens) {
+        if (!(key == ours)) return;
+        s->cached_ensemble = ens;
+        s->complete = true;
+        sync_processor_services(s, ens);
+    });
+    s->manager->setChangedCallback([s, ours](const StreamKey& key, const DABEnsemble& ens) {
+        if (!(key == ours)) return;
+        s->cached_ensemble = ens;
+        sync_processor_services(s, ens);
+    });
+    s->manager->setEtiCheckedCallback([s, ours](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
+                                                uint64_t invalid_scids, uint64_t damaged_scids) {
+        if (key == ours) process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
+    });
+}
+
 extern "C" { // Resume C API
 
 #define DVBDAB_STR_(x) #x
@@ -579,7 +602,8 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
     if (!config) return nullptr;
 
     try {
-        auto s = new dvbdab_streamer();
+        auto streamer = std::make_unique<dvbdab_streamer>();
+        dvbdab_streamer* s = streamer.get();
         s->config = *config;
         s->output_cb = nullptr;
         s->output_opaque = nullptr;
@@ -592,49 +616,12 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
         case DVBDAB_FORMAT_ETI_NA:
             // ETI-NA: TS -> etina_pipeline -> ETI-NI -> EnsembleManager -> audio
             // Uses same EnsembleManager path as IPv4 for FIC parsing and callbacks
-            s->manager = std::make_unique<EnsembleManager>();
-
-            // Set ensemble callbacks - for ETI-NA the key is (pid, 0)
-            s->manager->setBasicReadyCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                // ETI-NA key: ip=pid, port=0
-                if (key.ip == static_cast<uint32_t>(s->config.pid) && key.port == 0) {
-                    s->cached_ensemble = ens;
-                    s->basic_ready = true;
-                    if (s->processor) {
-                        setup_processor_from_ensemble(s, ens);
-                        auto_start_services_if_ready(s);
-                    }
-                }
-            });
-
-            s->manager->setCompleteCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == static_cast<uint32_t>(s->config.pid) && key.port == 0) {
-                    s->cached_ensemble = ens;
-                    s->complete = true;
-                    sync_processor_services(s, ens);
-                }
-            });
-
-            s->manager->setChangedCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == static_cast<uint32_t>(s->config.pid) && key.port == 0) {
-                    s->cached_ensemble = ens;
-                    sync_processor_services(s, ens);
-                }
-            });
-
-            // ETI callback from EnsembleManager -> shared ETI processing for audio
-            s->manager->setEtiCheckedCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
-                                          uint64_t invalid_scids, uint64_t damaged_scids) {
-                if (key.ip != static_cast<uint32_t>(s->config.pid) || key.port != 0) return;
-                process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
-            });
+            wire_manager(s, StreamKey{static_cast<uint32_t>(config->pid), 0});
             break;
 
         case DVBDAB_FORMAT_IPV4:
             // the IPv4 packets the caller took out of their encapsulation
             // (MPE, GSE) -> UDP -> EnsembleManager -> ETI
-            s->manager = std::make_unique<EnsembleManager>();
-
             // Create UDP extractor. With a filter only its stream gets parsed:
             // a GSE stream (an MPE PID) can carry several ensembles.
             s->udp_extractor = std::make_unique<UdpExtractor>(
@@ -645,88 +632,21 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
                     s->manager->processUdp(ip, port, payload, len);
                 });
 
-            // Set ensemble callbacks
-            s->manager->setBasicReadyCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == s->config.filter_ip && key.port == s->config.filter_port) {
-                    s->cached_ensemble = ens;
-                    s->basic_ready = true;
-                    if (s->processor) {
-                        setup_processor_from_ensemble(s, ens);
-                        auto_start_services_if_ready(s);
-                    }
-                }
-            });
-
-            s->manager->setCompleteCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == s->config.filter_ip && key.port == s->config.filter_port) {
-                    s->cached_ensemble = ens;
-                    s->complete = true;
-                    sync_processor_services(s, ens);
-                }
-            });
-
-            s->manager->setChangedCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == s->config.filter_ip && key.port == s->config.filter_port) {
-                    s->cached_ensemble = ens;
-                    sync_processor_services(s, ens);
-                }
-            });
-
-            // ETI callback from EnsembleManager -> shared ETI processing
-            s->manager->setEtiCheckedCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
-                                          uint64_t invalid_scids, uint64_t damaged_scids) {
-                if (key.ip != s->config.filter_ip || key.port != s->config.filter_port) return;
-                process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
-            });
+            wire_manager(s, StreamKey{config->filter_ip, config->filter_port});
             break;
 
         case DVBDAB_FORMAT_TSNI:
             // TSNI: TS -> parse sections with incrementing table_id -> ETI-NI -> EnsembleManager -> audio
             // Similar to ETI-NA but with different encapsulation (PUSI + pointer + sequence byte)
-            s->manager = std::make_unique<EnsembleManager>();
             s->tsni_frame_buffer.reserve(s->TSNI_FRAME_SIZE + 188);
-
-            // Set ensemble callbacks - for TSNI the key is (pid, 0) like ETI-NA
-            s->manager->setBasicReadyCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == static_cast<uint32_t>(s->config.pid) && key.port == 0) {
-                    s->cached_ensemble = ens;
-                    s->basic_ready = true;
-                    if (s->processor) {
-                        setup_processor_from_ensemble(s, ens);
-                        auto_start_services_if_ready(s);
-                    }
-                }
-            });
-
-            s->manager->setCompleteCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == static_cast<uint32_t>(s->config.pid) && key.port == 0) {
-                    s->cached_ensemble = ens;
-                    s->complete = true;
-                    sync_processor_services(s, ens);
-                }
-            });
-
-            s->manager->setChangedCallback([s](const StreamKey& key, const DABEnsemble& ens) {
-                if (key.ip == static_cast<uint32_t>(s->config.pid) && key.port == 0) {
-                    s->cached_ensemble = ens;
-                    sync_processor_services(s, ens);
-                }
-            });
-
-            // ETI callback from EnsembleManager -> shared ETI processing for audio
-            s->manager->setEtiCheckedCallback([s](const StreamKey& key, const uint8_t* data, size_t len, uint16_t,
-                                          uint64_t invalid_scids, uint64_t damaged_scids) {
-                if (key.ip != static_cast<uint32_t>(s->config.pid) || key.port != 0) return;
-                process_eti_frame(s, key, data, len, invalid_scids, damaged_scids);
-            });
+            wire_manager(s, StreamKey{static_cast<uint32_t>(config->pid), 0});
             break;
 
         default:
-            delete s;
             return nullptr;
         }
 
-        return s;
+        return streamer.release();
     } catch (...) {
         return nullptr;
     }
@@ -937,30 +857,14 @@ dvbdab_ensemble_t *dvbdab_streamer_get_ensemble(dvbdab_streamer_t *streamer)
     result->source_ip = streamer->config.filter_ip;
     result->source_port = streamer->config.filter_port;
     result->source_pid = streamer->config.pid;
-    result->service_count = static_cast<int>(ens.services.size());
     result->is_etina = (streamer->config.format == DVBDAB_FORMAT_ETI_NA) ? 1 : 0;
+    result->is_tsni = (streamer->config.format == DVBDAB_FORMAT_TSNI) ? 1 : 0;
     copy_ensemble_info(*result, ens);
     result->is_gse = 0;  /* the caller knows (IPv4 from GSE or MPE) */
 
-    if (result->service_count > 0) {
-        result->services = static_cast<dvbdab_service_t*>(
-            calloc(result->service_count, sizeof(dvbdab_service_t)));
-        if (!result->services) {
-            free(result);
-            return nullptr;
-        }
-
-        for (int i = 0; i < result->service_count; i++) {
-            const auto& svc = ens.services[i];
-            auto& out = result->services[i];
-
-            out.sid = svc.sid;
-            copy_label(out.label, svc.label);
-            out.bitrate = svc.bitrate;
-            out.subchannel_id = svc.subchannel_id;
-            out.dabplus = svc.dabplus ? 1 : 0;
-            copy_service_info(out, svc.language, svc.pty);
-        }
+    if (!fill_services(*result, ens.services)) {
+        free(result);
+        return nullptr;
     }
 
     return result;
@@ -1009,31 +913,11 @@ dvbdab_ensemble_t *dvbdab_streamer_get_all_ensembles(dvbdab_streamer_t *streamer
         out.source_ip = key.ip;       /* Actual discovered IP from key */
         out.source_port = key.port;   /* Actual discovered port from key */
         out.source_pid = 0;           /* the caller knows */
-        out.service_count = static_cast<int>(ens.services.size());
         out.is_gse = 0;               /* the caller knows (IPv4 from GSE or MPE) */
         out.is_etina = 0;
         copy_ensemble_info(out, ens);
 
-        if (out.service_count > 0) {
-            out.services = static_cast<dvbdab_service_t*>(
-                calloc(out.service_count, sizeof(dvbdab_service_t)));
-            if (!out.services) {
-                out.service_count = 0;
-                continue;
-            }
-
-            for (int j = 0; j < out.service_count; j++) {
-                const auto& svc = ens.services[j];
-                auto& svc_out = out.services[j];
-
-                svc_out.sid = svc.sid;
-                copy_label(svc_out.label, svc.label);
-                svc_out.bitrate = svc.bitrate;
-                svc_out.subchannel_id = svc.subchannel_id;
-                svc_out.dabplus = svc.dabplus ? 1 : 0;
-                copy_service_info(svc_out, svc.language, svc.pty);
-            }
-        }
+        fill_services(out, ens.services);
     }
 
     return result;
