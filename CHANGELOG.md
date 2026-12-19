@@ -6,9 +6,16 @@ tags of the repository.
 ## Unreleased
 
 Output
+- Logos: the images and the service information of each carousel are kept
+  apart. Two programme guides whose images have the same name gave each
+  other's services the wrong logo, with every round of the carousel.
 - Transcoding: an AU the decoder takes without giving sound is silence of its
   length. The audio after it came early, by one AU each.
 - C API: `dvbdab_streamer_get_ensemble()` sets `is_tsni`.
+- C++ API: `LogoStore` (`output/logo_store.hpp`);
+  `DabStreamProcessor::ServiceLogo` is its `Logo`. The header
+  `parsers/spi_si_parser.hpp`, which `output/dab_stream_processor.hpp`
+  includes, is installed.
 
 ## 2.13.0
 

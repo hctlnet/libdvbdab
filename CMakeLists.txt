@@ -85,6 +85,7 @@ add_library(dvbdab STATIC
     src/output/ts_muxer.cpp
     src/output/ts_tables.cpp
     src/output/dab_stream_processor.cpp
+    src/output/logo_store.cpp
     src/output/aac_transcoder.cpp
     src/utils/rs_dabplus.cpp
     src/ts_scanner.cpp
@@ -225,6 +226,7 @@ add_executable(test_stream_processor
     src/output/ts_muxer.cpp
     src/output/ts_tables.cpp
     src/output/dab_stream_processor.cpp
+    src/output/logo_store.cpp
     src/output/aac_transcoder.cpp
     src/utils/rs_dabplus.cpp
     src/output/dabplus_decoder.cpp
@@ -464,6 +466,7 @@ install(FILES
     src/parsers/pf_reassembler.hpp
     src/parsers/packet_decoder.hpp
     src/parsers/spi_parser.hpp
+    src/parsers/spi_si_parser.hpp
     src/parsers/ehb_parser.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dvbdab/parsers
 )
@@ -472,6 +475,7 @@ install(FILES
     src/output/ts_muxer.hpp
     src/output/ts_tables.hpp
     src/output/dab_stream_processor.hpp
+    src/output/logo_store.hpp
     src/output/dabplus_decoder.hpp
     src/output/aac_transcoder.hpp
     src/output/dab_mp2_decoder.hpp

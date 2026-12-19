@@ -3,6 +3,7 @@
 // Used by BOTH test programs AND streaming - SAME CODE PATH
 
 #include "ts_muxer.hpp"
+#include "logo_store.hpp"
 #include "dabplus_decoder.hpp"
 #include "aac_transcoder.hpp"
 #include "dab_mp2_decoder.hpp"
@@ -122,19 +123,13 @@ public:
     /// false when no service has this subchannel
     bool getServiceStats(uint8_t subchannel_id, ServiceStats& stats) const;
 
-    /// A logo of a service: an image file (PNG or JPEG) from the carousel of
-    /// the programme guide, which its service information gives to the service
-    struct ServiceLogo {
-        uint16_t sid;
-        const char* mime_type;   ///< "image/png" or "image/jpeg"
-        int width, height;       ///< pixels, as the image says (else as the service information says); 0 = not known
-        const uint8_t* data;
-        size_t len;
-    };
+    /// A logo of a service: an image file (PNG or JPEG) from a carousel of
+    /// the programme guide, whose service information gives it to the service
+    using ServiceLogo = LogoStore::Logo;
     /// Each logo of each service is told once, and again when its image
     /// changed (a service has logos of several sizes). Without a callback
     /// the images of the carousel are not kept.
-    void setLogoCallback(std::function<void(const ServiceLogo&)> cb) { logo_callback_ = std::move(cb); }
+    void setLogoCallback(std::function<void(const ServiceLogo&)> cb) { logos_.setCallback(std::move(cb)); }
 
     /// A slide of the slideshow of an audio service (MOT in its X-PAD, ETSI
     /// TS 101 499): an image file, JPEG or PNG, usually 320x240. What the
@@ -239,32 +234,14 @@ private:
     int64_t frame_no_{0};
     std::map<uint8_t, int64_t> mp2_last_frame_;
 
-    // Logos: the image objects of the carousel by their ContentName, what
-    // the service information says (by the url of the image), and what was
-    // told (service and url: the hash of the image)
-    struct LogoObject {
-        std::vector<uint8_t> data;
-        uint32_t hash;
-    };
-    static constexpr size_t MAX_LOGO_OBJECTS = 512;
-    static constexpr size_t MAX_LOGO_FILE = 1024 * 1024;
-    static constexpr size_t MAX_LOGO_BYTES = 16 * 1024 * 1024;
-    std::map<std::string, LogoObject> logo_objects_;
-    size_t logo_bytes_{0};
-    std::multimap<std::string, SpiLogo> logo_refs_;
-    bool si_seen_{false};
-    uint32_t si_hash_{0};
-    std::map<std::pair<uint16_t, std::string>, uint32_t> logos_told_;
-    std::function<void(const ServiceLogo&)> logo_callback_;
+    LogoStore logos_;
+
     // Slideshow: a MOT decoder per audio subchannel for the data groups of its X-PAD
     std::map<uint8_t, std::unique_ptr<PacketDecoder>> slide_decoders_;
     std::function<void(const ServiceSlide&)> slide_callback_;
     void attachSlides(uint8_t subchannel_id,
                       const std::function<void(std::function<void(const uint8_t*, size_t)>)>& set);
     void onSlide(uint8_t subchannel_id, uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len);
-    void onLogoImage(const std::string& name, const uint8_t* data, size_t len);
-    void onServiceInformation(const uint8_t* data, size_t len);
-    void tellLogos(const std::string& url);
 
     // External schedule callback
     std::function<void(const ServiceSchedule&)> external_schedule_callback_;
