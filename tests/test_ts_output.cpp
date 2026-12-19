@@ -676,6 +676,83 @@ int main() {
     }
 
     {
+        // a service nobody takes for a while: its slide of before does not
+        // come back with it, the next one of the station does
+        DabStreamProcessor p;
+        std::vector<uint8_t> rds;
+        p.setOutput([&](const uint8_t* d, size_t n) {
+            for (size_t o = 0; o + 188 <= n; o += 188) {
+                const uint8_t* t = d + o;
+                size_t pl = (t[3] & 0x20) ? 5 + t[4] : 4;
+                if (((t[1] & 0x1F) << 8 | t[2]) == 0x1100 && pl < 188) rds.insert(rds.end(), t + pl, t + 188);
+            }
+        });
+        add_services(p, 1);
+        auto slide = [&](const std::string& mark) {
+            std::vector<uint8_t> image(400, 0x20);
+            std::copy(mark.begin(), mark.end(), image.begin() + 60);
+            p.getMuxer().setSlide(0x1000, image.data(), image.size());
+        };
+        auto times = [&](const std::string& mark) {
+            int n = 0;
+            for (auto it = rds.begin(); (it = std::search(it, rds.end(), mark.begin(), mark.end())) != rds.end(); ++it) n++;
+            return n;
+        };
+        const uint16_t taken[] = {0x100, 0x1000, 0x1100};
+        p.setWantedPids(taken, 3);
+        run(p, 1, 2);
+        slide("COVER-ONE");
+        run(p, 1, 2);
+        const int shown = times("COVER-ONE");
+        rds.clear();
+        p.setWantedPids(nullptr, 0);
+        run(p, 1, 60);
+        const int alone = times("COVER-ONE");
+        p.setWantedPids(taken, 3);
+        run(p, 1, 60);
+        check(shown > 0 && alone == 0 && times("COVER-ONE") == 0,
+              "a service that is taken again does not show the slide of the time before");
+        slide("COVER-ONE");
+        run(p, 1, 2);
+        check(times("COVER-ONE") > 0, "the same slide, sent again by the station, is shown");
+        slide("COVER-TWO");
+        p.setWantedPids(nullptr, -1);
+        run(p, 1, 2);
+        check(times("COVER-TWO") > 0, "from taken to all taken the slide stays");
+    }
+
+    if (AacTranscoder::available()) {
+        // AUs the decoder gives no sound for (an END element alone):
+        // silence of their length, what follows keeps its time
+        auto unit = [](const std::string& bits) {
+            std::vector<uint8_t> b(7, 0);
+            b[0] = 0xFF;
+            b[1] = 0xF1;
+            for (size_t i = 0; i < bits.size(); i += 8) {
+                uint8_t v = 0;
+                for (size_t k = 0; k < 8; k++) v = static_cast<uint8_t>(v << 1 | (i + k < bits.size() && bits[i + k] == '1'));
+                b.push_back(v);
+            }
+            return b;
+        };
+        // a single channel element without spectral data, END; and END alone
+        const auto sound = unit("000" "0000" "01100100" "0" "00" "0" "000000" "0" "000" "111");
+        const auto empty = unit("11100000" "00000000");
+        int64_t last = 0;
+        AacTranscoder t(64, [&](const uint8_t*, size_t, int64_t pts) { last = pts; });
+        DabPlusParams params{};
+        params.dac_rate = 1;
+        for (int i = 0; i < 1000; i++) {
+            const auto& au = i % 20 == 5 ? empty : sound;
+            t.feed(au.data(), au.size(), i, params);
+        }
+        // 1000 AUs of 20 ms (without the 50 it would be a second less), of which the encoder
+        // holds some; to faad2 an AU without a channel is an error, which is silence as well
+        check(last > 90000 * 208 / 10 && last <= 90000 * 21 && t.getSilentAus() + t.getDecodeErrors() == 50,
+              "AUs without sound are silence of their length: the audio after them keeps its time");
+    }
+
+    {
         // EIT present/following by the time of the ensemble; the SDT says which service has which EIT
         const time_t t0 = 1795000000;
         auto id = [](time_t start) { return static_cast<int>((start / 60) & 0xFFFF); };

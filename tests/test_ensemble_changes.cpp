@@ -178,6 +178,9 @@ struct TsOut {
     std::map<uint16_t, Bytes> rds;           // the payload of the RDS PIDs (0x1100 + subchannel)
     std::set<uint16_t> programs;             // of the last PAT
     std::map<uint16_t, std::string> names;   // of the last SDT sections
+    std::map<uint16_t, Bytes> pmt;           // per service: the streams of its last PMT
+    std::map<uint16_t, int> cc;
+    int cc_errors = 0;
     int pat_version = -1, pat_changes = 0;
     uint64_t packets = 0;
     void section(uint16_t pid, const uint8_t* s, size_t n) {
@@ -190,6 +193,7 @@ struct TsOut {
             programs.clear();
             for (size_t p = 8; p + 4 <= n - 4; p += 4) programs.insert(static_cast<uint16_t>(s[p] << 8 | s[p + 1]));
         }
+        if (s[0] == 0x02) pmt[static_cast<uint16_t>(s[3] << 8 | s[4])] = Bytes(s + 8, s + n - 4);
         if (pid == 0x11 && s[0] == 0x42) {
             if (s[6] == 0) names.clear();
             for (size_t p = 11; p + 5 <= n - 4;) {
@@ -209,11 +213,16 @@ struct TsOut {
         for (size_t o = 0; o + 188 <= len; o += 188) {
             const uint8_t* k = d + o;
             uint16_t pid = static_cast<uint16_t>((k[1] & 0x1F) << 8 | k[2]);
+            if (k[3] & 0x10) {
+                auto last = cc.find(pid);
+                if (last != cc.end() && ((last->second + 1) & 15) != (k[3] & 15)) cc_errors++;
+                cc[pid] = k[3] & 15;
+            }
             size_t pl = 4;
             if (k[3] & 0x20) pl = 5 + k[4];
             if (pl >= 188) continue;
             if (pid >= 0x1100 && pid < 0x1140) rds[pid].insert(rds[pid].end(), k + pl, k + 188);
-            if (pid != 0 && pid != 0x11) continue;
+            if (pid != 0 && pid != 0x11 && (pid < 0x100 || pid >= 0x140)) continue;
             Bytes& b = sec[pid];
             if (k[1] & 0x40) {
                 size_t ptr = k[pl];
@@ -694,6 +703,41 @@ int main() {
         check(eon(0x1101, false, m1) && !eon(0x1101, true, m1), "at its end group 14B with TA(ON) off");
         st.run(fic, {1, 2}, 300);
         check(!eon(0x1101, false, m1b), "and that only once");
+    }
+
+    for (int first = 0; first < 2; first++) {
+        // two services share a subchannel (variants of a station), one of them
+        // moves to one of its own and comes back: the sound goes on for both
+        const uint16_t stays = first ? 0x1002 : 0x1001, moves = first ? 0x1001 : 0x1002;
+        const std::string who = first ? " (the first of them moves)" : " (the second of them moves)";
+        Fic shared;
+        shared.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3)}))});
+        shared.config2 = fig0(2, cat({service(0x1001, 1, true), service(0x1002, 1, true)}));
+        shared.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two")};
+        Fic split = shared;
+        split.config2 = fig0(2, cat({service(stays, 1, true), service(moves, 2, true)}));
+        Stream st;
+        auto units = [&](int subch) -> uint64_t {
+            dvbdab_service_stats_t v;
+            return dvbdab_streamer_get_service_stats(st.s, static_cast<uint8_t>(subch), &v, sizeof(v)) ? 0
+                                                                                                       : v.audio_units;
+        };
+        st.run(shared, {1, 2}, 250);
+        const uint64_t both = units(1);
+        check(both > 100 && st.out.programs.size() == 2, ("two services on one subchannel" + who).c_str());
+        st.run(split, {1, 2}, 250);
+        const uint64_t one = units(1), two = units(2);
+        st.run(split, {1, 2}, 250);
+        check(units(1) >= one + 140 && units(2) >= two + 140, ("apart, each has its sound" + who).c_str());
+        check(one > both, ("the decoder of the one that stays goes on" + who).c_str());
+        check(st.out.cc_errors == 0, ("no continuity error when a service leaves the subchannel" + who).c_str());
+        st.run(shared, {1, 2}, 250);
+        const uint64_t again = units(1);
+        st.run(shared, {1, 2}, 250);
+        check(units(1) >= again + 140 && again > one, ("together again, the sound goes on" + who).c_str());
+        check(st.out.cc_errors == 0, ("nor when one comes to it" + who).c_str());
+        check(st.out.pmt[0x1001] == st.out.pmt[0x1002] && !st.out.pmt[0x1001].empty(),
+              ("the PMT of both say the same of the audio they share" + who).c_str());
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

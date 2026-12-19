@@ -252,6 +252,36 @@ int main() {
         check(none && n == 1, "without a callback the images are not kept");
     }
 
+    {
+        // two services, each with a programme guide of its own in its X-PAD,
+        // and both call their image the same
+        DabStreamProcessor p;
+        std::vector<std::pair<uint16_t, uint8_t>> told;
+        p.setLogoCallback([&](const DabStreamProcessor::ServiceLogo& l) { told.push_back({l.sid, l.data[l.len - 1]}); });
+        add(p, 0xD391, 1);
+        add(p, 0xD592, 2);
+        auto guide = [&](uint32_t source, uint16_t sid, uint8_t mark) {
+            auto object = [&](uint16_t tid, int type, int sub, const char* name, const Bytes& d) {
+                MOTHeaderInfo h;
+                h.content_type = static_cast<uint8_t>(type);
+                h.content_subtype = static_cast<uint16_t>(sub);
+                h.content_name = name;
+                h.body_size = static_cast<uint32_t>(d.size());
+                h.valid = true;
+                p.onMotObject(source, tid, h, d.data(), d.size());
+            };
+            object(1, 7, 0, "si.EIB",
+                   service_info(item(0x28, cat({bearer(0x10EC, sid), logo("logo.png", 2, 128, 128)}))));
+            object(2, 2, 3, "logo.png", png(128, 128, mark));
+        };
+        for (int round = 0; round < 3; round++) {
+            guide(0x101, 0xD391, 0xAA);
+            guide(0x102, 0xD592, 0xBB);
+        }
+        check(told == std::vector<std::pair<uint16_t, uint8_t>>{{0xD391, 0xAA}, {0xD592, 0xBB}},
+              "images of the same name in two carousels: each service has its own, once");
+    }
+
     printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

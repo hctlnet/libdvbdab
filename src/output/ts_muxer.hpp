@@ -123,8 +123,9 @@ public:
     /**
      * @brief Drop the frames of a service that wait for their PES (its audio
      *        stops: what comes when it starts again is of another time)
+     * @param latm Those of its second audio stream as well
      */
-    void dropAudio(uint16_t sid);
+    void dropAudio(uint16_t sid, bool latm);
 
     /**
      * @brief Feed audio frame by subchannel ID (legacy compatibility)
@@ -236,6 +237,10 @@ public:
      * at once and then every 20 s; another image replaces it.
      */
     void setSlide(uint16_t sid, const uint8_t* data, size_t len);
+
+    /// No slide is on any more (nobody takes the service: when someone does
+    /// again, the one of now is another)
+    void dropSlide(uint16_t sid);
 
     /**
      * @brief The time of the ensemble (FIG 0/10), UTC in ms since 1970
@@ -364,32 +369,32 @@ private:
     // PCR tracking - use global timeline for multi-program sync
 
     // Audio frame buffering for PES aggregation (reduces overhead, improves playback)
-    struct AudioBuffer {
+    // - of an audio stream, by its PID: services that share a subchannel
+    // share its streams, and one of them can go while they go on
+    struct AudioStream {
         std::vector<uint8_t> data;
         int64_t first_pts{0};
         int64_t last_pts{-1};   // of the last frame fed (also after a flush), -1 = none
-        size_t frame_count{0};
+        int64_t step{0};        // PTS from one frame to the next, as seen so far
+        int64_t out_pts{-1};    // of the last frame put out, -1 = none
     };
-    std::map<uint16_t, int64_t> frame_step_;      // per service: PTS from one frame to the next
-    std::map<uint16_t, int64_t> last_audio_pts_;  // per service: PTS of the last frame put out
+    std::map<uint16_t, AudioStream> audio_streams_;
+    bool usesPid(uint16_t pid) const;             // whether a service has this audio stream
+    int64_t ownTime(const TsService& svc, int64_t pts) const;
     static constexpr int64_t PES_TARGET_PTS = 5400;   // a PES of 60 ms at least (and a PCR within 100 ms)
     static constexpr int64_t PCR_LEAD_PTS = 36000;    // the PCR is 400 ms before the PTS
-    std::map<uint16_t, AudioBuffer> audio_buffers_;
     static constexpr size_t PES_TARGET_SIZE = 1400;  // Target ~1400 bytes per PES (FFmpeg uses ~1355)
 
-    void flushAudioBuffer(uint16_t sid);
+    // What waits of a stream, as a PES: of the audio of a service with its
+    // PCR, of its second stream (the AUs in LATM) without
+    void flushAudio(uint16_t pid, AudioStream& st);
+    void flushLatm(uint16_t pid, AudioStream& st);
 
-    // The second audio stream of a service (the AUs in LATM): its PES carry no PCR
-    std::map<uint16_t, AudioBuffer> latm_buffers_;
-    std::map<uint16_t, int64_t> latm_step_;
-    void flushLatmBuffer(uint16_t sid);
-
-    // A frame into the buffer of a stream (step: the time from one frame to
-    // the next, as seen so far): what is there goes out first (flush) when
-    // the frame does not follow it, and the buffer with the frame when it is
-    // long enough
-    void bufferFrame(AudioBuffer& buf, int64_t& step, const uint8_t* data, size_t len, int64_t pts,
-                     const std::function<void()>& flush);
+    // A frame into the buffer of a stream: what is there goes out first
+    // (flush) when the frame does not follow it, and the buffer with the
+    // frame when it is long enough
+    void bufferFrame(uint16_t pid, const uint8_t* data, size_t len, int64_t pts,
+                     void (TsMuxer::*flush)(uint16_t, AudioStream&));
 
     // Time-based PSI output (PAT/PMT every 230ms, SDT every ~667ms)
     int64_t last_psi_pts_{-1};  // Last PTS when PSI was output (-1 = not yet)

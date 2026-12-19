@@ -110,8 +110,13 @@ struct AacTranscoder::Impl {
     // decoder held back becomes silence of its length
     bool restart_decoder();
     int out_rate_ = 0, core_rate_ = 0;
-    // one AU (without its ADTS header): its PCM into the FIFO; false = it did not decode
-    bool decode(const uint8_t* au, size_t len);
+    // one AU (without its ADTS header): its PCM into the FIFO
+    enum class Decoded {
+        Sound,      // what it gave is in the FIFO (faad2: of the AU before; nothing of the first one)
+        None,       // it was taken, but has no sound
+        Failed,
+    };
+    Decoded decode(const uint8_t* au, size_t len);
     void push_pcm(const float* pcm, size_t frames, int ch);
     void push_planar(const float* const* pcm, size_t frames, int ch);
     void push_silence(int64_t frames);
@@ -233,14 +238,15 @@ void AacTranscoder::Impl::close_decoder() {
     dec = nullptr;
 }
 
-bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
+AacTranscoder::Impl::Decoded AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
+    const bool first = fresh;
     fresh = false;
     NeAACDecFrameInfo fi;
     void* pcm = NeAACDecDecode(dec, &fi, const_cast<uint8_t*>(au), static_cast<unsigned long>(len));
-    if (fi.error || (fi.samples && !pcm)) return false;
-    if (fi.samples > 0 && fi.channels > 0)
-        push_pcm(static_cast<const float*>(pcm), fi.samples / fi.channels, fi.channels);
-    return true;
+    if (fi.error || (fi.samples && !pcm)) return Decoded::Failed;
+    if (fi.samples == 0 || fi.channels == 0) return first ? Decoded::Sound : Decoded::None;
+    push_pcm(static_cast<const float*>(pcm), fi.samples / fi.channels, fi.channels);
+    return Decoded::Sound;
 }
 
 #else
@@ -279,16 +285,16 @@ void AacTranscoder::Impl::close_decoder() {
     av_packet_free(&dpkt);
 }
 
-bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
+AacTranscoder::Impl::Decoded AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
     fresh = false;
-    if (av_new_packet(dpkt, static_cast<int>(len)) < 0) return false;
+    if (av_new_packet(dpkt, static_cast<int>(len)) < 0) return Decoded::Failed;
     std::copy(au, au + len, dpkt->data);
     int r = avcodec_send_packet(dec, dpkt);
     av_packet_unref(dpkt);
-    if (r < 0) return false;
-    // (an AU that gives no frame yet is not an error: as with faad2, the
-    // decoder may put it out later)
+    if (r < 0) return Decoded::Failed;
+    Decoded result = Decoded::None;
     while (avcodec_receive_frame(dec, dframe) == 0) {
+        result = Decoded::Sound;
         int ch = dframe->ch_layout.nb_channels;
         if (dframe->format == AV_SAMPLE_FMT_FLTP && ch > 0 && dframe->sample_rate == rate) {
             push_planar(reinterpret_cast<const float* const*>(dframe->extended_data),
@@ -306,7 +312,7 @@ bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
         }
         av_frame_unref(dframe);
     }
-    return true;
+    return result;
 }
 
 #endif
@@ -445,10 +451,18 @@ void AacTranscoder::feed(const uint8_t* adts, size_t len, int64_t au_slot, const
         silent_aus_ += lost;
         m.push_silence(lost * m.au_samples);
     }
-    if (!m.decode(adts + hl, len - hl)) {
+    switch (m.decode(adts + hl, len - hl)) {
+    case Impl::Decoded::Sound:
+        break;
+    case Impl::Decoded::None:   // its length all the same: what follows keeps its time
+        silent_aus_++;
+        m.push_silence(m.au_samples);
+        break;
+    case Impl::Decoded::Failed:
         decode_errors_++;
         m.push_silence(m.au_samples);
         m.failed = true;
+        break;
     }
     m.encode_ready();
 }

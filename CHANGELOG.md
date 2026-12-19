@@ -3,6 +3,29 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## Unreleased
+
+Output
+- Services that share a subchannel (the variants of a station between their
+  regional programmes): when one of them left it or moved to another, the
+  other one had no sound until the streamer was made anew. It goes on now,
+  and the continuity counters of the shared PIDs with it, also when a
+  service comes to a subchannel that runs; the PMT of each of them tells the
+  AAC profile.
+- A service that is taken again (`dvbdab_streamer_set_wanted_pids()`) no
+  longer shows the slide it had when it was left, until the station sends
+  the next one.
+- Logos: the images and the service information of each carousel are kept
+  apart. Two programme guides whose images have the same name gave each
+  other's services the wrong logo, with every round of the carousel.
+- Transcoding: an AU the decoder takes without giving sound is silence of its
+  length. The audio after it came early, by one AU each.
+- C API: `dvbdab_streamer_get_ensemble()` sets `is_tsni`.
+- C++ API: `LogoStore` (`output/logo_store.hpp`);
+  `DabStreamProcessor::ServiceLogo` is its `Logo`. The header
+  `parsers/spi_si_parser.hpp`, which `output/dab_stream_processor.hpp`
+  includes, is installed.
+
 ## 2.13.0
 
 Output
