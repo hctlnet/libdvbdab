@@ -3,7 +3,7 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
-## Unreleased
+## 2.13.1
 
 Output
 - Services that share a subchannel (the variants of a station between their
