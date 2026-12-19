@@ -3,10 +3,10 @@
 // Used by BOTH test programs AND streaming - SAME CODE PATH
 
 #include "ts_muxer.hpp"
-#include "logo_store.hpp"
 #include "dabplus_decoder.hpp"
 #include "aac_transcoder.hpp"
 #include "dab_mp2_decoder.hpp"
+#include "logo_store.hpp"
 #include "../parsers/packet_decoder.hpp"
 #include "../parsers/ehb_parser.hpp"
 #include "../parsers/spi_si_parser.hpp"
@@ -15,6 +15,8 @@
 #include <set>
 #include <memory>
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace dvbdab {
 
@@ -42,7 +44,7 @@ public:
 
     // True if the service / sub-channel was added
     bool hasService(uint16_t sid) const { return muxer_.hasService(sid); }
-    bool hasSubchannel(uint8_t subchannel_id) const { return subch_to_sid_.count(subchannel_id) != 0; }
+    bool hasSubchannel(uint8_t subchannel_id) const { return subchannels_.count(subchannel_id) != 0; }
 
     // Start decoding a service
     void startService(uint8_t subchannel_id);
@@ -188,9 +190,32 @@ private:
     TsMuxer muxer_;
     bool muxer_configured_{false};
 
-    // Audio decoders by subchannel_id
-    std::map<uint8_t, std::unique_ptr<DabPlusDecoder>> dabplus_decoders_;
-    std::map<uint8_t, std::unique_ptr<DabMp2Decoder>> mp2_decoders_;
+    // A subchannel with audio and what runs for it. Services may share one
+    // (the variants of a station between their regional programmes): it is
+    // decoded once, and goes on for the others when one of them leaves.
+    struct Subchannel {
+        std::vector<uint16_t> sids;     // its services; the first one has the label and the slides
+        std::unique_ptr<DabPlusDecoder> dabplus;    // the one or the other, when it is started
+        std::unique_ptr<DabMp2Decoder> mp2;
+        std::unique_ptr<AacTranscoder> transcoder;  // while one of its services is wanted
+        int aac_told{-1};                           // what the PMT was told of its DAB+ audio: profile << 8 | type
+        int64_t mp2_last_frame{-1};                 // the last frame number it got
+        // MOT decoders for data groups of its X-PAD: of the slideshow, and
+        // of the programme guide on the application type it was attached with
+        std::unique_ptr<PacketDecoder> slides;
+        std::unique_ptr<PacketDecoder> guide;
+        uint8_t guide_type{0};
+        std::string last_label, last_dlplus;        // for the log
+        bool started() const { return dabplus || mp2; }
+    };
+    std::map<uint8_t, Subchannel> subchannels_;
+    /// The service of a subchannel that has its label, its slides and its
+    /// audio stream; nullptr: none
+    const uint16_t* firstService(uint8_t subchannel_id) const;
+    const TsService* findService(uint16_t sid) const;
+    void startDabPlus(uint8_t subchannel_id, Subchannel& sub, const TsService& svc);
+    void startMp2(uint8_t subchannel_id, Subchannel& sub, const TsService& svc);
+    template <typename Decoder> void attachPad(uint8_t subchannel_id, Decoder& dec);
 
     // EPG: PacketDecoders for data subchannels (SAME as test_custom_muxer)
     std::map<uint8_t, std::unique_ptr<PacketDecoder>> epg_decoders_;
@@ -203,10 +228,7 @@ private:
     std::vector<DABAnnouncement> announcements_;
     void updateTraffic();
 
-    // The programme guide in the X-PAD of an audio service: a MOT decoder
-    // per subchannel, and the application type it was attached with
-    std::map<uint8_t, std::unique_ptr<PacketDecoder>> xpad_spi_decoders_;
-    std::map<uint8_t, uint8_t> xpad_spi_attached_;
+    // The programme guide in the X-PAD of an audio service
     void attachXpadSpi(uint8_t subchannel_id);
     EhbParser ehb_parser_;
 
@@ -215,32 +237,25 @@ private:
 
     // Service info
     std::vector<TsService> services_;
-    std::map<uint8_t, uint16_t> subch_to_sid_;
 
-    // Frame numbers from the FCT of the ETI frames (24 ms each), the last
-    // frame number each MP2 subchannel got
     int aac_output_{0};
     bool latm_copy_{false};   // the AUs of DAB+ also in LATM, on the latm_pid of a service
-    std::map<uint8_t, std::unique_ptr<AacTranscoder>> transcoders_;
-    std::map<uint8_t, std::string> last_dls_, last_dlplus_;  // per subchannel, for the log
     bool wanted_all_{true};
     std::set<uint16_t> wanted_pids_;
     bool isWanted(const TsService& svc) const;
-    void makeTranscoder(const TsService& svc);
-    // per DAB+ subchannel: profile and type of its audio the PMT was told
-    std::map<uint8_t, uint16_t> aac_said_;
+    bool isRdsWanted(const TsService& svc) const;   // the service, or its RDS stream alone
+    void makeTranscoder(uint8_t subchannel_id, int bitrate);
     void noteAacParams(uint8_t subchannel_id, const DabPlusParams& p);
+
+    // Frame numbers from the FCT of the ETI frames (24 ms each)
     int last_fct_{-1};
     int64_t frame_no_{0};
-    std::map<uint8_t, int64_t> mp2_last_frame_;
 
     LogoStore logos_;
 
-    // Slideshow: a MOT decoder per audio subchannel for the data groups of its X-PAD
-    std::map<uint8_t, std::unique_ptr<PacketDecoder>> slide_decoders_;
+    // Slideshow
     std::function<void(const ServiceSlide&)> slide_callback_;
-    void attachSlides(uint8_t subchannel_id,
-                      const std::function<void(std::function<void(const uint8_t*, size_t)>)>& set);
+    std::function<void(const uint8_t*, size_t)> makeSlides(uint8_t subchannel_id);
     void onSlide(uint8_t subchannel_id, uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len);
 
     // External schedule callback

@@ -675,6 +675,52 @@ int main() {
               "the statistics say both forms for the DAB+ service");
     }
 
+    {
+        // a service nobody takes for a while: its slide of before does not
+        // come back with it, the next one of the station does
+        DabStreamProcessor p;
+        std::vector<uint8_t> rds;
+        p.setOutput([&](const uint8_t* d, size_t n) {
+            for (size_t o = 0; o + 188 <= n; o += 188) {
+                const uint8_t* t = d + o;
+                size_t pl = (t[3] & 0x20) ? 5 + t[4] : 4;
+                if (((t[1] & 0x1F) << 8 | t[2]) == 0x1100 && pl < 188) rds.insert(rds.end(), t + pl, t + 188);
+            }
+        });
+        add_services(p, 1);
+        auto slide = [&](const std::string& mark) {
+            std::vector<uint8_t> image(400, 0x20);
+            std::copy(mark.begin(), mark.end(), image.begin() + 60);
+            p.getMuxer().setSlide(0x1000, image.data(), image.size());
+        };
+        auto times = [&](const std::string& mark) {
+            int n = 0;
+            for (auto it = rds.begin(); (it = std::search(it, rds.end(), mark.begin(), mark.end())) != rds.end(); ++it) n++;
+            return n;
+        };
+        const uint16_t taken[] = {0x100, 0x1000, 0x1100};
+        p.setWantedPids(taken, 3);
+        run(p, 1, 2);
+        slide("COVER-ONE");
+        run(p, 1, 2);
+        const int shown = times("COVER-ONE");
+        rds.clear();
+        p.setWantedPids(nullptr, 0);
+        run(p, 1, 60);
+        const int alone = times("COVER-ONE");
+        p.setWantedPids(taken, 3);
+        run(p, 1, 60);
+        check(shown > 0 && alone == 0 && times("COVER-ONE") == 0,
+              "a service that is taken again does not show the slide of the time before");
+        slide("COVER-ONE");
+        run(p, 1, 2);
+        check(times("COVER-ONE") > 0, "the same slide, sent again by the station, is shown");
+        slide("COVER-TWO");
+        p.setWantedPids(nullptr, -1);
+        run(p, 1, 2);
+        check(times("COVER-TWO") > 0, "from taken to all taken the slide stays");
+    }
+
     if (AacTranscoder::available()) {
         // AUs the decoder gives no sound for (an END element alone):
         // silence of their length, what follows keeps its time
