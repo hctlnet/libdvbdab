@@ -5,7 +5,9 @@ tags of the repository.
 
 ## Unreleased
 
-API
+Output
+- Transcoding: an AU the decoder takes without giving sound is silence of its
+  length. The audio after it came early, by one AU each.
 - C API: `dvbdab_streamer_get_ensemble()` sets `is_tsni`.
 
 ## 2.13.0
