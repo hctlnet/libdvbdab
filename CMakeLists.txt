@@ -261,41 +261,29 @@ add_executable(test_fct_gaps
     tests/test_fct_gaps.cpp
 )
 
-# Test full library pipeline: MPE capture → UdpExtractor → EdiParser → ETI frames
+# Test full library pipeline: MPE capture → UdpExtractor → EDI parser → ETI frames
 add_executable(test_eti_output
     tests/test_eti_output.cpp
-    src/parsers/udp_extractor.cpp
-    tools/edi_parser.cpp
 )
+target_link_libraries(test_eti_output dvbdab)
 
 # Test superframe sync detection and firecode verification
 add_executable(test_superframe_sync
     tests/test_superframe_sync.cpp
-    src/parsers/udp_extractor.cpp
-    tools/edi_parser.cpp
 )
+target_link_libraries(test_superframe_sync dvbdab)
 
 # Test audio extraction from DAB/DAB+ subchannels
 add_executable(test_audio_extract
     tests/test_audio_extract.cpp
-    src/parsers/udp_extractor.cpp
-    tools/edi_parser.cpp
-    src/output/dabplus_decoder.cpp
-    src/utils/rs_dabplus.cpp
-    src/output/pad_decoder.cpp
-    src/output/charsets.cpp
-    src/output/rds_uecp.cpp
-    src/output/dab_mp2_decoder.cpp
-    src/logging.cpp
 )
-target_link_libraries(test_audio_extract ZLIB::ZLIB)
+target_link_libraries(test_audio_extract dvbdab)
 
 # Detect subchannel type (DAB+ vs DAB/MP2 vs DATA)
 add_executable(test_subch_type
     tests/test_subch_type.cpp
-    src/parsers/udp_extractor.cpp
-    tools/edi_parser.cpp
 )
+target_link_libraries(test_subch_type dvbdab)
 
 # Test TsScanner - auto-detect DAB ensembles from raw TS
 add_executable(test_ts_scanner

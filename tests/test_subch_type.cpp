@@ -1,7 +1,7 @@
 // Extract raw subchannel data and analyze for MP2/DAB+ signatures
 #include "support/mpe_ip_source.hpp"
 #include "../src/parsers/udp_extractor.hpp"
-#include "../tools/edi_parser.hpp"
+#include "support/edi_parser.hpp"
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -78,7 +78,7 @@ int main(int argc, char* argv[]) {
     int frame_count = 0;
     const int MAX_FRAMES = 10;  // Get 10 frames = 2 superframes
 
-    EdiParser edi_parser([&](const uint8_t* frame, size_t len, uint16_t /*dflc*/) {
+    dvbdab::test::EdiParser edi_parser([&](const uint8_t* frame, size_t len, uint16_t /*dflc*/) {
         if (len != 6144 || frame_count >= MAX_FRAMES) return;
 
         uint8_t nst = frame[5] & 0x7F;

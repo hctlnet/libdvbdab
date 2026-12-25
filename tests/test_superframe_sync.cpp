@@ -3,7 +3,7 @@
 
 #include "support/mpe_ip_source.hpp"
 #include "../src/parsers/udp_extractor.hpp"
-#include "../tools/edi_parser.hpp"
+#include "support/edi_parser.hpp"
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -221,7 +221,7 @@ int main(int argc, char* argv[]) {
     int frame_count = 0;
     const int MAX_FRAMES = 100;  // Check first 100 frames (20 superframes)
 
-    EdiParser edi_parser([&](const uint8_t* frame, size_t len, uint16_t /*dflc*/) {
+    dvbdab::test::EdiParser edi_parser([&](const uint8_t* frame, size_t len, uint16_t /*dflc*/) {
         if (frame_count < MAX_FRAMES) {
             checker.processFrame(frame, len);
             frame_count++;
