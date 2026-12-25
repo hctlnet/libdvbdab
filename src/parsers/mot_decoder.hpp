@@ -131,7 +131,8 @@ private:
                         const uint8_t* data, size_t len);
     void newDirectory(uint16_t address, Carousel& carousel, std::vector<uint8_t> directory);
     void dropCarousel(std::map<uint16_t, Carousel>::iterator carousel);
-    void complete(Objects::iterator object);
+    void setListed(Objects::iterator object, bool listed);
+    void complete(Objects::iterator object, bool header_changed);
     void clear(Object& object, Segments& segments);
     Objects::iterator remove(Objects::iterator object);
     bool makeRoom(size_t need);

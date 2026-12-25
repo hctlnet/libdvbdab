@@ -132,6 +132,7 @@ void MotDecoder::addSegment(uint16_t address, Part part, uint16_t transport_id, 
         clear(object, segments);
         if (part == Part::HEADER) clear(object, object.body);
     }
+    const bool repeated = segments.parts.count(number) != 0 && (!last || segments.last >= 0);
     if (!segments.parts.count(number)) {
         const size_t need = len + SEGMENT_SHARE;
         if (object.bytes + need > MAX_OBJECT || !makeRoom(need)) {
@@ -145,17 +146,20 @@ void MotDecoder::addSegment(uint16_t address, Part part, uint16_t transport_id, 
     if (last) segments.last = number;
     object.touched = clock_;
     queue(object).insert({object.touched, key});
-    complete(it);
+    if (!repeated) complete(it, part == Part::HEADER);
 }
 
 // Hands an object out once all of it is there, and then forgets it: the
-// carousel will bring it again.
-void MotDecoder::complete(Objects::iterator it) {
+// carousel will bring it again. header_changed: the last segment belongs to the
+// header. Otherwise a header that is there has been read before, and reading a
+// long one again with each segment of the body would take a lot of time.
+void MotDecoder::complete(Objects::iterator it, bool header_changed) {
     const uint16_t address = static_cast<uint16_t>(it->first >> 16), transport_id = static_cast<uint16_t>(it->first);
     MOTHeaderInfo info;
     size_t header_size = 0;
     bool readable = false;
     if (it->second.header.whole()) {
+        if (!header_changed && !it->second.body.whole()) return;
         const std::vector<uint8_t> header = it->second.header.join();
         readable = parseMotHeader(header.data(), header.size(), info, header_size);
         if (readable && info.body_size == 0) {
@@ -276,6 +280,10 @@ bool MotDecoder::readDirectory(const std::vector<uint8_t>& directory, std::vecto
     }
     std::stable_sort(entries.begin(), entries.end(),
                      [](const Entry& a, const Entry& b) { return a.transport_id < b.transport_id; });
+    // If an id is listed more than once, its first header counts
+    entries.erase(std::unique(entries.begin(), entries.end(),
+                              [](const Entry& a, const Entry& b) { return a.transport_id == b.transport_id; }),
+                  entries.end());
     return true;
 }
 
@@ -285,47 +293,52 @@ const MotDecoder::Entry* MotDecoder::find(const std::vector<Entry>& entries, uin
     return it != entries.end() && it->transport_id == transport_id ? &*it : nullptr;
 }
 
+// Only looks at the objects that the old or the new directory lists: there may
+// be thousands of others, and a new directory may come in every packet.
 void MotDecoder::newDirectory(uint16_t address, Carousel& carousel, std::vector<uint8_t> directory) {
     std::vector<Entry> entries;
     if (!readDirectory(directory, entries)) return;
     LOG_DEBUG(MOT, "directory of packet address " << address << ": " << entries.size() << " objects");
 
-    std::vector<uint32_t> waiting;   // the objects that only lacked their header
     const uint32_t first = static_cast<uint32_t>(address) << 16;
-    for (auto it = objects_.lower_bound(first); it != objects_.end() && it->first <= (first | 0xFFFF);) {
-        const uint16_t transport_id = static_cast<uint16_t>(it->first);
-        const Entry* before = find(carousel.entries, transport_id);
-        const Entry* now = find(entries, transport_id);
-        const bool same = before && now && before->size == now->size &&
-                          std::equal(carousel.directory.begin() + static_cast<std::ptrdiff_t>(before->at),
-                                     carousel.directory.begin() + static_cast<std::ptrdiff_t>(before->at + before->size),
-                                     directory.begin() + static_cast<std::ptrdiff_t>(now->at));
-        if (before && !same) {
-            it = remove(it);   // it is gone, or its id stands for something else now
-            continue;
-        }
-        queue(it->second).erase({it->second.touched, it->first});
-        it->second.listed = now != nullptr;
-        queue(it->second).insert({it->second.touched, it->first});
-        if (now && it->second.body.whole()) waiting.push_back(it->first);
-        ++it;
+    for (const Entry& before : carousel.entries) {
+        const Entry* now = find(entries, before.transport_id);
+        if (now && before.size == now->size &&
+            std::equal(carousel.directory.begin() + static_cast<std::ptrdiff_t>(before.at),
+                       carousel.directory.begin() + static_cast<std::ptrdiff_t>(before.at + before.size),
+                       directory.begin() + static_cast<std::ptrdiff_t>(now->at))) continue;
+        const auto it = objects_.find(first | before.transport_id);
+        if (it != objects_.end()) remove(it);   // it is gone, or its id stands for something else now
+    }
+    std::vector<uint32_t> waiting;   // the objects that only lacked their header
+    for (const Entry& now : entries) {
+        const auto it = objects_.find(first | now.transport_id);
+        if (it == objects_.end()) continue;
+        setListed(it, true);
+        if (it->second.body.whole()) waiting.push_back(it->first);
     }
     carousel.directory = std::move(directory);
     carousel.entries = std::move(entries);
     for (const uint32_t key : waiting) {
         const auto it = objects_.find(key);
-        if (it != objects_.end()) complete(it);
+        if (it != objects_.end()) complete(it, false);
     }
 }
 
 void MotDecoder::dropCarousel(std::map<uint16_t, Carousel>::iterator carousel) {
     const uint32_t first = static_cast<uint32_t>(carousel->first) << 16;
-    for (auto it = objects_.lower_bound(first); it != objects_.end() && it->first <= (first | 0xFFFF); ++it) {
-        queue(it->second).erase({it->second.touched, it->first});
-        it->second.listed = false;
-        queue(it->second).insert({it->second.touched, it->first});
+    for (const Entry& entry : carousel->second.entries) {
+        const auto it = objects_.find(first | entry.transport_id);
+        if (it != objects_.end()) setListed(it, false);
     }
     carousels_.erase(carousel);
+}
+
+void MotDecoder::setListed(Objects::iterator it, bool listed) {
+    if (it->second.listed == listed) return;
+    queue(it->second).erase({it->second.touched, it->first});
+    it->second.listed = listed;
+    queue(it->second).insert({it->second.touched, it->first});
 }
 
 } // namespace dvbdab

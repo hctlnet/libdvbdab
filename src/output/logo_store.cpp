@@ -38,6 +38,7 @@ void LogoStore::image(uint32_t carousel, const std::string& name, const uint8_t*
         return;   // (an earlier one of this name stays)
     }
     Image& image = c.images[name];
+    if (!known) images_++;
     image.data.assign(data, data + len);
     image.hash = hash;
     image.seen = clock_;
@@ -95,6 +96,7 @@ LogoStore::Carousel& LogoStore::touch(uint32_t carousel) {
 }
 
 void LogoStore::drop(Carousels::iterator carousel) {
+    images_ -= carousel->second.images.size();
     bytes_ -= carousel->second.bytes;
     for (const auto& [name, information] : carousel->second.information) logos_ -= information.logos.size();
     carousels_.erase(carousel);
@@ -123,7 +125,7 @@ bool LogoStore::named(const Carousel& c, const std::string& name) {
 bool LogoStore::makeRoom(Carousel& c, const std::string& name, size_t bytes, size_t images) {
     for (;;) {
         const bool own = c.images.size() + images > MAX_IMAGES || c.bytes + bytes > MAX_BYTES;
-        if (!own && bytes_ + bytes <= MAX_BYTES_ALL) return true;
+        if (!own && images_ + images <= MAX_IMAGES_ALL && bytes_ + bytes <= MAX_BYTES_ALL) return true;
 
         // Of the images that are not logos, the one not seen for the longest time
         Carousel* from = nullptr;
@@ -140,6 +142,7 @@ bool LogoStore::makeRoom(Carousel& c, const std::string& name, size_t bytes, siz
         if (from) {
             from->bytes -= oldest->second.data.size();
             bytes_ -= oldest->second.data.size();
+            images_--;
             from->images.erase(oldest);
         } else if (own || !dropSilent(c)) {
             return false;

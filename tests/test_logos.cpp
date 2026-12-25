@@ -203,6 +203,24 @@ static void testStore() {
         s.add(SID);
         check(s.told.size() == 64 && s.told[0].second == png(128, 128, 36), "of 100 carousels the last 64 are kept");
     }
+    {
+        // 5120 small images in ten carousels, more than all of them together may have
+        Store s;
+        s.add(SID);
+        s.image(0, "logo.png", png(128, 128, 0x11));
+        s.information(0, "si", service_info(service(SID, {"logo.png"})));
+        for (uint32_t c = 0; c < 10; c++) {
+            for (int i = 0; i < 511; i++) s.image(c, "image" + std::to_string(i), png(320, 240, static_cast<uint8_t>(c)));
+        }
+        s.told.clear();
+        s.information(1, "si", service_info(service(SID, {"image0"})));
+        const bool oldest_gone = s.told.empty();
+        s.information(9, "si", service_info(service(SID, {"image0"})));
+        check(oldest_gone && s.told.size() == 1 && s.told[0].second == png(320, 240, 9), "of 5120 images in all carousels the oldest are dropped");
+        s.add(0xD592);
+        s.information(0, "more", service_info(service(0xD592, {"logo.png"})));
+        check(s.told.size() == 2 && s.told[1].first == 0xD592 && s.told[1].second == png(128, 128, 0x11), "but not the logos");
+    }
 }
 
 int main() {

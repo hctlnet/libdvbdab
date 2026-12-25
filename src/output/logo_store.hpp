@@ -89,6 +89,7 @@ private:
     static constexpr size_t MAX_INFORMATION = 8;
     static constexpr size_t MAX_TOLD = 8192;
     static constexpr size_t MAX_CAROUSELS = 64;                  // and of all of them together
+    static constexpr size_t MAX_IMAGES_ALL = 4096;
     static constexpr size_t MAX_BYTES_ALL = 32 * 1024 * 1024;
     static constexpr size_t MAX_LOGOS_ALL = 16384;               // pairs of a service and an image
     static constexpr uint64_t SILENT = 2048;                     // after this many objects of others, a carousel is silent
@@ -98,6 +99,7 @@ private:
     uint8_t ecc_{0};
     uint16_t eid_{0};
     Carousels carousels_;
+    size_t images_{0};       // in all carousels
     size_t bytes_{0};        // of all images
     size_t logos_{0};        // in all service information
     uint64_t clock_{0};      // counts the objects
