@@ -30,7 +30,8 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     frames from what it has decoded itself (DAB from an antenna) gives them CRCs
     that match even if its Viterbi decoder has left wrong bytes. An ETI frame
     from ETI-NA or TS NI whose header CRC matches but whose data CRC does not
-    goes to the DAB+ subchannels as well; for the others it is lost.
+    goes to the DAB+ and the data subchannels as well, because they have checks
+    of their own; for an MP2 subchannel it is lost.
   - Lost TS packets of ETI-NA and TS NI (2.14 on): the continuity counter
     tells how many packets are missing, and zeros take their place. A lost
     packet therefore only damages the frame it was part of, and everything

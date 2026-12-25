@@ -81,8 +81,9 @@ public:
     // tells lost frames too: the audio keeps its time line, gaps stay gaps.
     void feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids);
     // and damaged_scids: their data came with errors (the CRC of the ETI frame
-    // did not match): a DAB+ decoder corrects it with the RS code of its
-    // superframes, for the others it is lost
+    // did not match). A DAB+ decoder corrects them with the RS code of its
+    // superframes, and packets of data services have checksums of their own;
+    // for DAB audio the frame is lost
     void feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids, uint64_t damaged_scids);
 
     // Update service label
@@ -176,7 +177,7 @@ public:
     size_t getAudioFrameCount() const { return audio_frame_count_; }
     size_t getEpgScheduleCount() const { return epg_schedule_count_; }
     size_t getTsPacketCount() const { return muxer_.getPacketCount(); }
-    size_t getDataSubchannelCount() const { return data_subchannels_.size(); }
+    size_t getDataSubchannelCount() const { return data_subchannels_.size(); }   ///< those that are read now
 
 private:
     // the dynamic label and DL Plus tags of a service (DAB+ or DAB)
@@ -219,10 +220,19 @@ private:
     void startMp2(uint8_t subchannel_id, Subchannel& sub, const TsService& svc);
     template <typename Decoder> void attachPad(uint8_t subchannel_id, Decoder& dec);
 
-    // EPG: PacketDecoders for data subchannels (SAME as test_custom_muxer)
-    std::map<uint8_t, std::unique_ptr<PacketDecoder>> epg_decoders_;
+    // The subchannels that no audio service uses, and the decoders of their
+    // packets: this is one of the ways the programme guide comes. Only a few
+    // are read at a time; one that has been silent for some seconds makes room
+    // for another.
+    struct DataSubchannel {
+        PacketDecoder decoder;
+        int64_t last_frame{0};
+    };
+    std::map<uint8_t, DataSubchannel> data_subchannels_;
     static constexpr size_t MAX_DATA_SUBCHANNELS = 8;
-    std::set<uint8_t> data_subchannels_;
+    static constexpr int64_t DATA_GONE_FRAMES = 250;   // 6 s
+    DataSubchannel* dataSubchannel(uint8_t scid);
+
     std::map<uint64_t, uint32_t> files_read_;   // programme information: carousel and transport id -> hash of the file
     std::set<uint64_t> mot_objects_seen_;       // carousels and transport ids that were logged
 

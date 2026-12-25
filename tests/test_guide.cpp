@@ -509,6 +509,32 @@ static void testEit() {
         check(b.eit.text(0x1001) == say(moved), "a day without programmes empties that day");
     }
 
+    // Services that come later than their guide: with the next round it is there, also
+    // when their subchannels were read as data until then
+    for (int late : {1, 5, 12}) {
+        const std::vector<Entry> one = {{0, 1, "News"}, {1, 1, "Concert"}};
+        Broadcast b;
+        b.addAudio(0x1001, 1);
+        b.addAudio(0x1002, 2);
+        for (int i = 0; i < late; i++) b.addData(10 + i);
+        b.addData();
+        const uint16_t last = static_cast<uint16_t>(0x1100 + late - 1);
+        const std::vector<MotFile> files = {day(1, 0x1001, 0, 4, one), day(2, last, 0, 4, one)};
+        b.run(2);
+        b.data.carousel(3, 1, files);
+        b.run(4);
+        for (auto& s : b.ensemble.services) {
+            if (s.packets && s.subchannel != Broadcast::DATA) {
+                s = {static_cast<unsigned>(0x1100 + s.subchannel - 10), "Late " + std::to_string(s.subchannel), s.subchannel, 48, false};
+            }
+        }
+        b.run(4);
+        b.data.carousel(3, 1, files);
+        b.run(14);
+        check(b.eit.services.size() == static_cast<size_t>(2 + late) && b.eit.text(0x1001) == say(one) && b.eit.text(last) == say(one),
+              std::to_string(late) + " service(s) that come later than the guide");
+    }
+
     {
         // The same file for a service id of another country: this ensemble's own one is not touched
         const std::vector<Entry> one = {{0, 1, "News"}};

@@ -407,8 +407,9 @@ typedef struct {
     uint64_t eti_frames;         /* ETI frames that went to the services */
     uint64_t eti_frames_lost;    /* frames missing by the frame counter */
     uint64_t eti_bad_frames;     /* ETI-NA, TS NI: frames dropped for the CRC of their header */
-    uint64_t eti_bad_data;       /* ETI-NA, TS NI: frames whose data CRC failed (FIC not
-                                    read, their subchannels count as lost) */
+    uint64_t eti_bad_data;       /* ETI-NA, TS NI: frames whose data CRC failed. Their FIC is
+                                    not read, and MP2 audio counts them as lost; DAB+ and
+                                    data subchannels have checks of their own */
     uint64_t etina_resyncs;      /* ETI-NA: times the frame sync was searched anew */
     uint64_t edi_partial_frames; /* EDI: frames from AF packets with lost PF fragments */
     uint64_t ts_packets;         /* TS packets put out */

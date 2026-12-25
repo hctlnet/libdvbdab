@@ -164,6 +164,7 @@ void DabStreamProcessor::addService(const TsService& service) {
     updateRds();
     logos_.serviceAdded();
     files_read_.clear();   // (what they say about this service was left out so far)
+    data_subchannels_.erase(svc.subchannel_id);
 }
 
 void DabStreamProcessor::removeService(uint16_t sid) {
@@ -544,6 +545,27 @@ void DabStreamProcessor::onMotObject(uint32_t source, uint16_t tid, const MOTHea
     }
 }
 
+// The decoder of a data subchannel, or nullptr if there are too many of them
+DabStreamProcessor::DataSubchannel* DabStreamProcessor::dataSubchannel(uint8_t scid) {
+    auto it = data_subchannels_.find(scid);
+    if (it == data_subchannels_.end()) {
+        if (data_subchannels_.size() >= MAX_DATA_SUBCHANNELS) {
+            for (auto other = data_subchannels_.begin(); other != data_subchannels_.end();) {
+                if (frame_no_ - other->second.last_frame > DATA_GONE_FRAMES) other = data_subchannels_.erase(other);
+                else ++other;
+            }
+            if (data_subchannels_.size() >= MAX_DATA_SUBCHANNELS) return nullptr;
+        }
+        it = data_subchannels_.emplace(std::piecewise_construct, std::forward_as_tuple(scid), std::forward_as_tuple()).first;
+        it->second.decoder.setMotCallback([this, scid](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
+                                                       size_t file_len) {
+            onMotObject(1u + scid, tid, hdr, file_data, file_len);
+        });
+    }
+    it->second.last_frame = frame_no_;
+    return &it->second;
+}
+
 void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len) {
     feedEtiFrame(eti_ni, len, 0);
 }
@@ -599,63 +621,33 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
 
         if (stream_offset + stream_size > len) break;
 
+        const uint8_t* stream = eti_ni + stream_offset;
+        stream_offset += stream_size;
+
         // Not in this frame: lost for its decoder
-        if ((invalid_scids >> scid) & 1) {
-            stream_offset += stream_size;
-            continue;
-        }
+        if ((invalid_scids >> scid) & 1) continue;
 
         auto found = subchannels_.find(scid);
-        Subchannel* sub = found != subchannels_.end() ? &found->second : nullptr;
-        // (DAB+ checks its superframes, and corrects wrong bytes, wherever they come from)
-        if (sub && sub->dabplus) {
-            sub->dabplus->feedFrame(eti_ni + stream_offset, stream_size, frame_no_);
-            stream_offset += stream_size;
+        if (found == subchannels_.end()) {
+            // A subchannel that no audio service uses may carry the packets of a
+            // data service. Each has a checksum, so it does not matter if others
+            // are damaged.
+            if (DataSubchannel* d = dataSubchannel(scid)) d->decoder.feedSubchannelData(stream, stream_size);
             continue;
         }
-        // Damaged data, for all but DAB+: as lost
-        if ((damaged_scids >> scid) & 1) {
-            stream_offset += stream_size;
-            continue;
+        Subchannel& sub = found->second;
+        if (sub.dabplus) {
+            // (this decoder checks its superframes and corrects wrong bytes by itself)
+            sub.dabplus->feedFrame(stream, stream_size, frame_no_);
+        } else if (sub.mp2 && !((damaged_scids >> scid) & 1)) {
+            // Nothing would reveal a wrong byte in it, so damaged data counts as
+            // lost. After lost frames, the part of an MPEG frame that is buffered
+            // is dropped; the time of the next one follows from the frame it begins
+            // in.
+            if (sub.mp2_last_frame >= 0 && frame_no_ - sub.mp2_last_frame > 1) sub.mp2->resync();
+            sub.mp2_last_frame = frame_no_;
+            sub.mp2->feedFrame(stream, stream_size, frame_no_);
         }
-        if (sub && sub->mp2) {
-            // Lost frames: what is buffered of an MPEG frame goes; the
-            // time of the next one follows from the frame it begins in
-            if (sub->mp2_last_frame >= 0 && frame_no_ - sub->mp2_last_frame > 1) sub->mp2->resync();
-            sub->mp2_last_frame = frame_no_;
-            sub->mp2->feedFrame(eti_ni + stream_offset, stream_size, frame_no_);
-            stream_offset += stream_size;
-            continue;
-        }
-
-        // The subchannel of an audio service that is not started carries no
-        // packets: its bytes would only now and then look like one
-        if (sub) {
-            if (data_subchannels_.erase(scid)) {
-                epg_decoders_.erase(scid);
-            }
-            stream_offset += stream_size;
-            continue;
-        }
-
-        // Process data subchannels for EPG accumulation
-        if (epg_decoders_.size() < MAX_DATA_SUBCHANNELS && data_subchannels_.insert(scid).second) {
-            auto decoder = std::make_unique<PacketDecoder>();
-
-            decoder->setMotCallback([this, scid](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
-                                                 size_t file_len) {
-                onMotObject(1u + scid, tid, hdr, file_data, file_len);
-            });
-
-            epg_decoders_[scid] = std::move(decoder);
-        }
-
-        auto epg_it = epg_decoders_.find(scid);
-        if (epg_it != epg_decoders_.end()) {
-            epg_it->second->feedSubchannelData(eti_ni + stream_offset, stream_size);
-        }
-
-        stream_offset += stream_size;
     }
 }
 
