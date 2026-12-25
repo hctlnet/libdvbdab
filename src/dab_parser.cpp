@@ -570,7 +570,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                     pos += 2;
                 }
 
-                if (info.primary_subch >= 0) {
+                if (info.primary_subch >= 0 && (service_map_.size() < MAX_SERVICES || service_map_.count(sid))) {
                     service_map_[sid] = info;
                     service_seen_[sid] = fic_frame_;
                     LOG_DEBUG(FIC, "FIG 0/2: Found service SID=0x" << std::hex << sid

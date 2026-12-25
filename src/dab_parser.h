@@ -173,6 +173,7 @@ private:
         int secondary_subch;
     };
     std::map<uint32_t, ServiceInfo> service_map_;
+    static constexpr size_t MAX_SERVICES = 253;   // as many as the PAT of a TS has room for
 
     struct PacketModeInfo {
         int subchid;

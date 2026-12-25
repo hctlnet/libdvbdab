@@ -1,6 +1,7 @@
-// Tests for the multiplexer on its own: the clock by which the tables go out when
-// the services are on different time lines, and services that share a subchannel
-// and with it their streams. Synthetic data, no capture needed.
+// Tests for the multiplexer on its own: how the programme guide changes, the clock by
+// which the tables go out when the services are on different time lines, services that
+// share a subchannel and with it their streams, and the limits of a transport stream.
+// Synthetic data, no capture needed.
 
 #include "../src/output/rds_uecp.hpp"
 #include "../src/output/ts_muxer.hpp"
@@ -380,10 +381,23 @@ static void testShared() {
           "with the last one they go: another service there begins without them");
 }
 
+static void testLimits() {
+    // A PAT is one section: it has room for 253 services
+    Mux m;
+    for (int i = 0; i < 300; i++) {
+        TsService s = service(static_cast<uint16_t>(1 + i), static_cast<uint8_t>(i));
+        s.pmt_pid = static_cast<uint16_t>(0x100 + i);
+        m.ts.addService(s);
+    }
+    m.run(3 * SECOND);
+    check(m.programs[0] == 253 && m.eit.services.size() == 300, "a PAT with 253 services of 300");
+}
+
 int main() {
     testSchedule();
     testClock();
     testShared();
+    testLimits();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

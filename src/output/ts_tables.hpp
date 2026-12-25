@@ -69,7 +69,11 @@ struct TsService {
     uint8_t rds_pty{0};        ///< its programme type as RDS has it (FIG 0/17 with the RDS table), 0 = none
 };
 
-/// The PAT: every service with the PID of its PMT
+/// The number of services a TS can have here: the PAT is a single section, and
+/// a section of at most 1024 bytes has no room for more
+inline constexpr size_t MAX_TS_SERVICES = 253;
+
+/// The PAT: every service with the PID of its PMT (the first MAX_TS_SERVICES)
 std::vector<uint8_t> buildPatSection(uint16_t tsid, uint8_t version, const std::vector<TsService>& services);
 
 /// The PMT of a service, in its pmt_version: its audio (which carries the

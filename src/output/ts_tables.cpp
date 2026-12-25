@@ -57,7 +57,8 @@ std::vector<uint8_t> buildPatSection(uint16_t tsid, uint8_t version, const std::
     section.push_back(0x00);
 
     // Program entries
-    for (const auto& svc : services) {
+    for (size_t i = 0; i < services.size() && i < MAX_TS_SERVICES; i++) {
+        const TsService& svc = services[i];
         section.push_back((svc.sid >> 8) & 0xFF);
         section.push_back(svc.sid & 0xFF);
         section.push_back(0xE0 | ((svc.pmt_pid >> 8) & 0x1F));
