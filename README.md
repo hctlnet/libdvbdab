@@ -464,12 +464,12 @@ make -C build
 (cd build && ctest)
 ```
 
-`ctest` runs the tests that check themselves with synthetic input - the EDI
-input with damaged and crafted packets, the DAB+ decoder, dynamic labels and
-RDS, the TS that goes out (through a small TS checker), the limits of the
-packet mode decoder - and each fuzz harness over its seeds. Fuzzing itself:
-[fuzz/README.md](fuzz/README.md). The other programs in `tests/` print what
-they find in a capture; captures are not in the repository.
+`ctest` runs the tests that check themselves with synthetic input - EDI,
+ETI-NA and TS NI with lost, damaged and crafted packets, the DAB+ decoder,
+dynamic labels and RDS, MOT carousels, the programme guide and the logos, the
+TS that goes out (through a small TS checker) - and each fuzz harness over its
+seeds. Fuzzing itself: [fuzz/README.md](fuzz/README.md). The other programs in
+`tests/` print what they find in a capture; captures are not in the repository.
 
 The ensembles libdvbdab was tested with, by satellite and from the air, and
 how each is carried (EDI in MPE or GSE, ETI-NA, TS NI):
@@ -596,9 +596,11 @@ Deterministic PID allocation based on subchannel_id:
 
 - ETSI EN 300 401 - DAB system specification
 - ETSI TS 102 563 - DAB+ audio (HE-AAC)
-- ETSI EN 300 799 - ETI format
-- ETSI TS 102 980 - DLS (Dynamic Label Segment)
-- ETSI TS 102 371 - EHB (Electronic Programme Guide)
+- ETSI ETS 300 799 - ETI, the interface to the transmitters (ETI-NI, ETI-NA)
+- ETSI TS 102 693, TS 102 821 - EDI, the same over IP
+- ETSI EN 301 234 - MOT, the protocol of slides and carousels
+- ETSI TS 102 980 - Dynamic Label Plus
+- ETSI TS 102 371, TS 102 818 - SPI, the programme guide and the logos
 - ISO/IEC 13818-1 - MPEG-2 Systems (TS structure)
 - ETSI EN 300 468 - DVB SI (Service Information)
 
