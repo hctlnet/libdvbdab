@@ -3,10 +3,10 @@
  * @file dab_stream_parser.h
  * @brief DAB stream parser - converts EDI to ETI frames
  *
- * Data flow: IPv4/UDP packets → EDI/AF packets → ETI-NI frames
+ * Data flow: EDI packets (PF, AF) → ETI-NI frames
  *
- * This parser handles the EDI layers (the IP packets come from the
- * caller, which takes them out of their encapsulation: MPE, GSE):
+ * This parser handles the EDI layers (the packets come from the caller, which
+ * takes them out of their encapsulation: UDP, IP, MPE, GSE):
  * - EDI PF fragment reassembly
  * - EDI AF packet parsing (tag decoding: *ptr, deti, est1-64)
  * - ETI-NI frame assembly (6144 bytes, ETSI EN 300 799)
@@ -61,7 +61,7 @@ struct EDI_Builder {
 };
 
 /**
- * @brief Complete DAB stream parser: IPv4/UDP → EDI → ETI → FIC/FIG
+ * @brief Complete DAB stream parser: EDI → ETI → FIC/FIG
  *
  * Converts the EDI packets of one multicast stream (DAB-over-IP) into
  * ETI-NI frames. Internally uses DABParser for FIC/FIG parsing to
@@ -74,7 +74,7 @@ struct EDI_Builder {
  *       // Process ETI frame
  *   });
  *   while (!parser.is_complete()) {
- *       parser.process_ip_packet(ip_packet, len);
+ *       parser.process_edi_packet(udp_payload, len);
  *   }
  *   auto ensemble = parser.get_ensemble();
  * @endcode
@@ -94,9 +94,6 @@ public:
 
     // Process raw EDI packet (PF or AF) directly
     bool process_edi_packet(const uint8_t* edi_data, size_t len);
-
-    // Process an IPv4 packet (its UDP payload: EDI)
-    bool process_ip_packet(const uint8_t* ip_packet, size_t len);
 
     // Get parsed ensemble info
     const DABEnsemble& get_ensemble() const;
@@ -144,13 +141,14 @@ private:
         size_t off;
         size_t len;
     };
-    int handle_edi_packet(const uint8_t* pkt, size_t len);
-    int handle_af_packet(const uint8_t* pkt, size_t len);
-    int handle_pf_packet(const uint8_t* pkt, size_t len);
+    void handle_edi_packet(const uint8_t* pkt, size_t len);
+    void handle_pf_packet(const uint8_t* pkt, size_t len);
+    // decodes an AF packet and makes its frame
+    void handle_af_packet(const uint8_t* pkt, size_t len);
+    bool decode_af_packet(const uint8_t* pkt, size_t len);
 
-    bool decode_tagpacket(const uint8_t* pkt, size_t len);
-    // the same, recording the TAG items (offsets in the AF packet) into layout
-    bool decode_tagpacket(const uint8_t* pkt, size_t len, std::vector<TagPos>* layout);
+    // records the TAG items (offsets in the AF packet) in layout
+    bool decode_tagpacket(const uint8_t* pkt, size_t len, std::vector<TagPos>& layout);
     bool decode_starptr(const uint8_t* value, size_t len);
     bool decode_deti(const uint8_t* value, size_t len);
     bool decode_estn(const uint8_t* value, size_t len, uint8_t n);
@@ -160,14 +158,8 @@ private:
     // subchannels whose data did not come; fic_fresh, whether its FIC came
     bool assemble_eti_frame(bool partial, uint64_t invalid_scids, bool fic_fresh);
 
-    bool check_crc(const uint8_t* data, size_t len);
-
     uint32_t target_ip_;
     uint16_t target_port_;
-    uint16_t last_af_seq_ = 0;
-
-    // Statistics counters
-    size_t ip_count_ = 0;
 
     // Debug counters
     int edi_count_ = 0;
@@ -177,9 +169,9 @@ private:
     int tag_count_ = 0;
     int tagpkt_count_ = 0;
     int eti_count_ = 0;
-    int crc_check_count_ = 0;
 
     PF_Reassembler pf_reassembler_;
+    AF_Packet af_;               // the one it handed out last
     EDI_Builder edi_;
     DABParser fic_parser_;
 
@@ -196,22 +188,17 @@ private:
         size_t size = 0;
     };
     std::array<StcInfo, 64> last_stc_{};
-    // The PF sequence number of the AF being decoded (from a PF packet);
-    // the last one with a frame counter (DETI), its counter; the last one
-    // that went out as a frame
+    // The PF sequence number of the AF being decoded (from a PF packet); that
+    // of the last one with a frame counter (DETI), and this counter
     int32_t cur_pseq_ = -1;
     int32_t last_pseq_ = -1;
     uint16_t last_dflc_ = 0;
-    int32_t last_out_pseq_ = -1;
     int partial_af_count_ = 0;
 
-    // an AF packet of PF sequence number pseq that comes after the last one out
-    bool pseq_in_order(int32_t pseq) const;
     bool est_complete() const;
     uint64_t est_mask_ = 0;      // est TAGs of the packet being decoded (bit n-1)
     bool est_bad_ = false;       // one of them was not taken
-    int pseq_behind_ = 0;        // PF packets in a row with a sequence number far behind
-    void handle_partial_af(const PF_Partial& part);
+    void handle_partial_af(const AF_Packet& part);
 };
 
 } // namespace dvbdab

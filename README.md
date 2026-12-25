@@ -39,7 +39,10 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
   - EDI without PFT FEC: of an AF packet with lost PF fragments the
     subchannels whose bytes came are still taken (the TAG items of the last
     complete AF packet locate them); the others are marked
-    (`EtiFrameExCallback`), the C API streamer uses it.
+    (`EtiFrameExCallback`), the C API streamer uses it. The fragments may
+    arrive in any order, and those of several AF packets may be interleaved.
+    When one is missing, the frames behind it wait up to about 70 ms for it
+    (2.14 on).
 
 - **DAB+ output** (`aac_output` of the streamer config, 2.2 on)
   - DAB+ AUs are 960-sample frames. ADTS cannot say so: decoders take 1024
@@ -462,8 +465,9 @@ how each is carried (EDI in MPE or GSE, ETI-NA, TS NI):
 
 ## Standalone Tools
 
-`edi_info` and `edi_extract` (sources in `tools/`, with an EDI parser of
-their own that needs no FIC) are built with the library and not installed.
+`edi_info` and `edi_extract` (sources in `tools/`) are built with the library
+and not installed. They read the TAG items of the EDI packets directly and
+need no FIC.
 
 The tools and tests read MPE captures (`tests/support/mpe_ip_source.hpp`
 takes the IPv4 packets out of one PID); with 2.0 they no longer read GSE or

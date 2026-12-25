@@ -19,30 +19,13 @@ void DABStreamParser::reset() {
     pf_reassembler_.reset();
     fic_parser_.reset();
     edi_ = EDI_Builder{};
-    last_af_seq_ = 0;
     layout_.clear();
     layout_len_ = 0;
     last_stc_ = {};
     cur_pseq_ = -1;
     last_pseq_ = -1;
     last_dflc_ = 0;
-    last_out_pseq_ = -1;
     partial_af_count_ = 0;
-}
-
-bool DABStreamParser::check_crc(const uint8_t* data, size_t len) {
-    if (len < 2) return false;
-
-    uint16_t crc_from_packet = read_be16(data + len - 2);
-    uint16_t crc = crc16_ccitt_xor(data, len - 2);
-
-    crc_check_count_++;
-    LOG_DEBUG(STREAM, "CRC check #" << crc_check_count_ << " len=" << len
-             << " expected=0x" << std::hex << crc_from_packet
-             << " calculated=0x" << crc << std::dec
-             << (crc_from_packet == crc ? " OK" : " FAIL"));
-
-    return crc_from_packet == crc;
 }
 
 bool DABStreamParser::process_edi_packet(const uint8_t* edi_data, size_t len) {
@@ -53,68 +36,18 @@ bool DABStreamParser::process_edi_packet(const uint8_t* edi_data, size_t len) {
     return fic_parser_.is_complete();
 }
 
-bool DABStreamParser::process_ip_packet(const uint8_t* ip, size_t len) {
-    if (len < 28) return fic_parser_.is_complete();
-    if ((ip[0] >> 4) != 4) return fic_parser_.is_complete();
-
-    int ip_hdr_len = (ip[0] & 0x0F) * 4;
-    if (ip_hdr_len < 20 || (size_t)ip_hdr_len > len) return fic_parser_.is_complete();
-
-    if (ip[9] != 17) return fic_parser_.is_complete();
-
-    if (len < (size_t)ip_hdr_len + 8) return fic_parser_.is_complete();
-    const uint8_t* udp = ip + ip_hdr_len;
-    uint16_t udp_len = (udp[4] << 8) | udp[5];
-
-    if (udp_len < 8 || udp_len > len - ip_hdr_len) {
-        return fic_parser_.is_complete();
-    }
-
-    const uint8_t* edi_data = udp + 8;
-    size_t edi_len = udp_len - 8;
-
-    ip_count_++;
-
-    if (ip_count_ <= 3 || ip_count_ % 500 == 0) {
-        LOG_INFO(STREAM, "process_ip_packet: ip_count=" << ip_count_
-                 << " len=" << len << " ip_hdr_len=" << ip_hdr_len
-                 << " udp_len=" << udp_len << " edi_len=" << edi_len
-                 << " edi_type=" << (char)edi_data[0] << (char)edi_data[1]);
-    }
-
-    if (edi_len > 0 && edi_len <= len - ip_hdr_len - 8) {
-        edi_count_++;
-        handle_edi_packet(edi_data, edi_len);
-    }
-
-    return fic_parser_.is_complete();
+void DABStreamParser::handle_edi_packet(const uint8_t* pkt, size_t len) {
+    if (len < 2) return;
+    if (pkt[0] == 'A' && pkt[1] == 'F') handle_af_packet(pkt, len);
+    else if (pkt[0] == 'P' && pkt[1] == 'F') handle_pf_packet(pkt, len);
 }
 
-int DABStreamParser::handle_edi_packet(const uint8_t* pkt, size_t len) {
-    if (len < 2) return -1;
-
-    if (pkt[0] == 'A' && pkt[1] == 'F') {
-        int ret = handle_af_packet(pkt, len);
-        if (ret > 0) {
-            assemble_eti_frame();
-        }
-        return ret;
-    } else if (pkt[0] == 'P' && pkt[1] == 'F') {
-        int ret = handle_pf_packet(pkt, len);
-        if (ret > 0) {
-            assemble_eti_frame();
-        }
-        return ret;
-    }
-
-    return -1;
-}
-
-int DABStreamParser::handle_pf_packet(const uint8_t* pkt, size_t len) {
+void DABStreamParser::handle_pf_packet(const uint8_t* pkt, size_t len) {
     PF_Header hdr;
     if (!pf_reassembler_.parse_pf_header(pkt, len, hdr)) {
-        LOG_WARN(STREAM, "PF header parse failed, len=" << len);
-        return -1;
+        // (anything sent to this address that begins with "PF" ends up here)
+        LOG_DEBUG(STREAM, "PF header parse failed, len=" << len);
+        return;
     }
 
     pf_count_++;
@@ -124,60 +57,38 @@ int DABStreamParser::handle_pf_packet(const uint8_t* pkt, size_t len) {
                   << " plen=" << hdr.plen << " len=" << len);
     }
 
-    // A sender that starts anew (or another one taking over) goes on with a
-    // sequence number of its own. One far behind the last would be taken for
-    // old packets until it has caught up - up to 13 minutes of nothing. A few
-    // such packets in a row are the new counter: start with it.
-    if (pf_reassembler_.behind(hdr.pseq)) {
-        if (++pseq_behind_ >= 8) {
-            LOG_DEBUG(STREAM, "PF sequence starts anew at " << hdr.pseq);
-            pf_reassembler_.reset();
-            last_out_pseq_ = -1;
-            last_pseq_ = -1;
+    pf_reassembler_.add_fragment(hdr, pkt, len);
+    while (pf_reassembler_.take(af_)) {
+        if (af_.first) {
+            // this may be another sender, and nothing is known about its packets yet
             layout_.clear();
-            pseq_behind_ = 0;
+            last_pseq_ = -1;
         }
-    } else {
-        pseq_behind_ = 0;
-    }
-
-    size_t af_len = 0;
-    const uint8_t* af_data = pf_reassembler_.add_fragment(hdr, pkt, len, af_len);
-
-    // The AFs before it that stay incomplete: what came of them (they are
-    // older, their frames go out first)
-    PF_Partial part;
-    while (pf_reassembler_.take_partial(part)) {
-        handle_partial_af(part);
-    }
-
-    if (af_data && af_len > 0) {
+        if (!af_.complete) {
+            handle_partial_af(af_);
+            continue;
+        }
         af_assembled_count_++;
         if (af_assembled_count_ <= 5 || af_assembled_count_ % 100 == 0) {
-            LOG_DEBUG(STREAM, "PF reassembled AF packet #" << af_assembled_count_ << " len=" << af_len);
+            LOG_DEBUG(STREAM, "PF reassembled AF packet #" << af_assembled_count_ << " len=" << af_.data.size());
         }
-        if (!pseq_in_order(hdr.pseq)) {
-            return 0;
-        }
-        cur_pseq_ = hdr.pseq;
-        int ret = handle_af_packet(af_data, af_len);
+        cur_pseq_ = af_.pseq;
+        handle_af_packet(af_.data.data(), af_.data.size());
         cur_pseq_ = -1;
-        if (ret > 0) {
-            last_out_pseq_ = hdr.pseq;
-        }
-        return ret;
     }
-
-    return 0;
 }
 
-int DABStreamParser::handle_af_packet(const uint8_t* pkt, size_t len) {
+void DABStreamParser::handle_af_packet(const uint8_t* pkt, size_t len) {
+    if (decode_af_packet(pkt, len)) assemble_eti_frame();
+}
+
+bool DABStreamParser::decode_af_packet(const uint8_t* pkt, size_t len) {
     constexpr size_t AFPACKET_HEADER_LEN = 10;
 
     if (len < AFPACKET_HEADER_LEN || pkt[0] != 'A' || pkt[1] != 'F') {
         af_process_count_++;
         LOG_DEBUG(STREAM, "AF bad sync or len=" << len);
-        return -1;
+        return false;
     }
 
     uint32_t taglength = read_be32(pkt + 2);
@@ -192,14 +103,18 @@ int DABStreamParser::handle_af_packet(const uint8_t* pkt, size_t len) {
 
     if (pt != 'T') {
         LOG_DEBUG(STREAM, "AF pt=" << (int)pt << " not T");
-        return -1;
+        return false;
     }
 
-    size_t total_len = AFPACKET_HEADER_LEN + taglength + (has_crc ? 2 : 0);
-    if (len < total_len) {
-        LOG_DEBUG(STREAM, "AF len=" << len << " < total=" << total_len);
-        return -1;
+    // (the lengths in the header are compared before anything is added to them,
+    // because size_t may have only 32 bits)
+    const size_t crc_len = has_crc ? 2 : 0;
+    const size_t rest = len - AFPACKET_HEADER_LEN;
+    if (rest < crc_len || taglength > rest - crc_len) {
+        LOG_DEBUG(STREAM, "AF len=" << len << " too short for taglength=" << taglength);
+        return false;
     }
+    const size_t total_len = AFPACKET_HEADER_LEN + taglength + crc_len;
 
     if (has_crc) {
         uint16_t crc_from_pkt = read_be16(pkt + total_len - 2);
@@ -207,13 +122,13 @@ int DABStreamParser::handle_af_packet(const uint8_t* pkt, size_t len) {
         if (CHECKSUMS_CHECKED && crc_from_pkt != crc) {
             LOG_DEBUG(STREAM, "AF CRC fail (got=0x" << std::hex << crc_from_pkt
                      << " calc=0x" << crc << std::dec << ")");
-            return -1;
+            return false;
         }
     }
 
     // Its TAG items: the layout for incomplete AFs (from PF packets) after it
     std::vector<TagPos> layout;
-    decode_tagpacket(pkt + AFPACKET_HEADER_LEN, taglength, &layout);
+    decode_tagpacket(pkt + AFPACKET_HEADER_LEN, taglength, layout);
     if (cur_pseq_ >= 0 && edi_.is_eti && edi_.m_fc_valid) {
         layout_ = std::move(layout);
         layout_len_ = total_len;
@@ -233,15 +148,13 @@ int DABStreamParser::handle_af_packet(const uint8_t* pkt, size_t len) {
                  << " mid=" << (int)edi_.m_fc.mid);
     }
 
-    return 1;
+    return true;
 }
 
-bool DABStreamParser::decode_tagpacket(const uint8_t* pkt, size_t tagsize) {
-    return decode_tagpacket(pkt, tagsize, nullptr);
-}
-
-bool DABStreamParser::decode_tagpacket(const uint8_t* pkt, size_t tagsize, std::vector<TagPos>* layout) {
+bool DABStreamParser::decode_tagpacket(const uint8_t* pkt, size_t tagsize, std::vector<TagPos>& layout) {
     tagpkt_count_++;
+    // (without a deti TAG this is no frame, and must not repeat the one before it)
+    edi_.m_fc_valid = false;
     edi_.m_fc.nst = 0;
     est_mask_ = 0;
     est_bad_ = false;
@@ -266,11 +179,9 @@ bool DABStreamParser::decode_tagpacket(const uint8_t* pkt, size_t tagsize, std::
         uint32_t taglen = taglen_bits / 8;
 
         const uint8_t* val = pkt + i + 8;
-        if (i + 8 + taglen > tagsize) break;
-        if (layout) {
-            // the value in the AF packet: after its 10 byte header
-            layout->push_back({tagId, 10 + i + 8, taglen});
-        }
+        if (taglen > tagsize - i - 8) break;
+        // the value in the AF packet: after its 10 byte header
+        layout.push_back({tagId, 10 + i + 8, taglen});
 
         if (tagId == 0x2a707472) {  // "*ptr"
             decode_starptr(val, taglen);
@@ -410,7 +321,7 @@ bool DABStreamParser::assemble_eti_frame(bool partial, uint64_t invalid_scids, b
     if (edi_.m_fc.ficf &&
         ((edi_.m_fc.mid == 3 && edi_.fic_length != 32 * 4) ||
          (edi_.m_fc.mid != 3 && edi_.fic_length != 24 * 4))) {
-        LOG_WARN(STREAM, "ETI FIC length mismatch: mid=" << edi_.m_fc.mid << " fic_len=" << (int)edi_.fic_length);
+        LOG_DEBUG(STREAM, "ETI FIC length mismatch: mid=" << edi_.m_fc.mid << " fic_len=" << (int)edi_.fic_length);
         return false;
     }
 
@@ -527,22 +438,14 @@ bool DABStreamParser::assemble_eti_frame(bool partial, uint64_t invalid_scids, b
     return true;
 }
 
-bool DABStreamParser::pseq_in_order(int32_t pseq) const {
-    uint16_t d = static_cast<uint16_t>(pseq - last_out_pseq_);
-    return last_out_pseq_ < 0 || (d != 0 && d < 32768);
-}
-
 // An AF packet of which fragments did not come: with the TAG items of the
 // last complete one (the layout of an ensemble stays as long as its
 // configuration), the ones whose bytes came are decoded; a subchannel whose
 // data did not come is marked invalid, without the DETI the frame counter
 // follows from the PF sequence number. TAG heads that came must be those of
 // the layout, the AF header the same length.
-void DABStreamParser::handle_partial_af(const PF_Partial& part) {
-    if (layout_.empty() || last_pseq_ < 0 || part.data.size() < layout_len_ ||
-        !pseq_in_order(part.pseq)) {
-        return;
-    }
+void DABStreamParser::handle_partial_af(const AF_Packet& part) {
+    if (layout_.empty() || last_pseq_ < 0 || part.data.size() < layout_len_) return;
     const uint8_t* af = part.data.data();
     if (part.covers(0, 10) &&
         (af[0] != 'A' || af[1] != 'F' ||
@@ -596,9 +499,7 @@ void DABStreamParser::handle_partial_af(const PF_Partial& part) {
     }
     if (est_bad_ || !est_complete()) return;
     partial_af_count_++;
-    if (assemble_eti_frame(true, invalid, deti)) {
-        last_out_pseq_ = part.pseq;
-    }
+    assemble_eti_frame(true, invalid, deti);
 }
 
 const DABEnsemble& DABStreamParser::get_ensemble() const {
