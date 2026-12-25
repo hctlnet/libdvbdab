@@ -10,6 +10,7 @@
 #include "../src/logging.h"
 #include "../src/utils/crc_utils.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -341,6 +342,15 @@ struct Tuned {
 
 static Bytes other(Bytes fig0_) { fig0_[1] |= 0x40; return fig0_; }   // OE = 1 in a FIG 0
 
+// FIG 0/10 of a time in seconds since 1970
+static Bytes date_and_time(int64_t t, bool long_form) {
+    const int mjd = 40587 + static_cast<int>(t / 86400), s = static_cast<int>(t % 86400), hh = s / 3600, mm = s / 60 % 60;
+    Bytes b = {static_cast<uint8_t>(mjd >> 10), static_cast<uint8_t>(mjd >> 2),
+               static_cast<uint8_t>((mjd & 3) << 6 | (long_form ? 0x08 : 0) | hh >> 2), static_cast<uint8_t>((hh & 3) << 6 | mm)};
+    if (long_form) b.insert(b.end(), {static_cast<uint8_t>(s % 60 << 2), 0});
+    return fig0(10, b);
+}
+
 // What does not concern this ensemble as it is now, and labels down to their last character
 static void test_foreign_and_labels() {
     {
@@ -391,10 +401,50 @@ static void test_foreign_and_labels() {
     }
 }
 
+// The time of a sender that only gives hours and minutes
+static void test_short_time() {
+    Tuned t;
+    const std::vector<Bytes> labels = t.fic.labels;
+    const int64_t start = 1795046370;                       // 2026-11-18 23:59:30 UTC
+    const int first = t.n;
+    const auto now = [&] { return static_cast<double>(start) + (t.n - first) * 0.024; };
+    double early = 0, wrong = 0;
+    const auto seconds = [&](int count, bool long_form) {
+        for (int i = 0; i < count; i++) {
+            t.fic.labels = {date_and_time(static_cast<int64_t>(now() + 0.024), long_form)};
+            t.run(1);
+            t.fic.labels = labels;
+            t.run(41);
+            // (the FIG comes once a second: the minute is up to a second old when it changes)
+            if (t.time() >= 0) wrong = std::max(wrong, std::abs(now() - t.time()));
+            else early = now();
+        }
+    };
+    seconds(27, false);
+    check(t.time() < 0, "hours and minutes alone are no time yet");
+    seconds(150, false);
+    check(early > 0 && early < static_cast<double>(start) + 32 && wrong <= 1.02,
+          "the time is known when the minute changes, and right from then on, also over midnight");
+    // six minutes were lost: no guess at the second, the next change of the minute tells it
+    const double before = t.time();
+    t.fic.labels = {date_and_time(static_cast<int64_t>(before) + 360, false)};
+    t.run(30);
+    check(std::abs(t.time() - before - 0.72) < 0.01, "a minute that does not follow the last one does not tell when it began");
+    t.fic.labels = {date_and_time(static_cast<int64_t>(before) + 420, false)};
+    t.run(1);
+    check(static_cast<int64_t>(t.time()) % 60 == 0 && t.time() > before + 300, "the one after it is");
+    t.fic.labels = {date_and_time(start, true)};
+    t.run(1);
+    t.fic.labels = {date_and_time(start + 60, false), date_and_time(start + 120, false)};
+    t.run(10);
+    check(std::abs(t.time() - static_cast<double>(start) - 0.24) < 0.01, "the long form counts at once and takes precedence over the short one");
+}
+
 int main() {
     set_log_callback([](LogLevel, const char*, const char*) {});
 
     test_foreign_and_labels();
+    test_short_time();
 
     check(dvbdab_version() == (DVBDAB_VERSION_MAJOR << 16 | DVBDAB_VERSION_MINOR << 8 | DVBDAB_VERSION_PATCH) &&
               std::string(dvbdab_version_string()) == std::to_string(DVBDAB_VERSION_MAJOR) + "." +

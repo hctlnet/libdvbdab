@@ -109,6 +109,7 @@ void DABParser::reset() {
     utc_ms_ = 0;
     utc_frame_ = -1;
     utc_long_ = false;
+    utc_minute_ = 0;
     no_fic_.clear();
     no_fic_frame_ = 0;
 }
@@ -413,7 +414,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
             if (len < 4) return;
             bool long_form = data[2] & 0x08;
             if (long_form && len < 6) return;
-            if (!long_form && utc_long_) return;   // the long form is the better one
             int64_t mjd = (data[0] & 0x7F) << 10 | data[1] << 2 | data[2] >> 6;
             int hours = (data[2] & 0x07) << 2 | data[3] >> 6;
             int minutes = data[3] & 0x3F;
@@ -421,7 +421,16 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
             int ms = long_form ? (data[4] & 0x03) << 8 | data[5] : 0;
             // 51544 is 2000-01-01; a seconds field of 60 is a leap second
             if (mjd < 51544 || hours > 23 || minutes > 59 || seconds > 60 || ms > 999) return;
-            utc_ms_ = ((mjd - 40587) * 86400 + hours * 3600 + minutes * 60 + seconds) * 1000 + ms;
+            const int64_t minute = (mjd - 40587) * 1440 + hours * 60 + minutes;
+            if (!long_form) {
+                // The short form, which older senders use, comes once a second
+                // as well, but the second is only known at the moment the minute
+                // changes
+                const bool next_minute = minute == utc_minute_ + 1;
+                utc_minute_ = minute;
+                if (!next_minute || utc_long_) return;   // the long form is the better one
+            }
+            utc_ms_ = (minute * 60 + seconds) * 1000 + ms;
             utc_frame_ = fic_frame_;
             utc_long_ = long_form;
             break;

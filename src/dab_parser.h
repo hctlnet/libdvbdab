@@ -122,7 +122,8 @@ public:
 
     /// The date and time the ensemble sends (FIG 0/10): UTC in milliseconds
     /// since 1970 as of the FIC frame `frame` (frames() counts them, 24 ms
-    /// apart). false when none came yet.
+    /// apart). false when none came yet; from a sender that only gives hours and
+    /// minutes, the time is known once the minute has changed.
     bool utc(int64_t& utc_ms, int64_t& frame) const {
         if (utc_frame_ < 0) return false;
         utc_ms = utc_ms_;
@@ -274,6 +275,7 @@ private:
     int64_t utc_ms_ = 0;
     int64_t utc_frame_ = -1;
     bool utc_long_ = false;
+    int64_t utc_minute_ = 0;   // of the last short form (minutes since 1970)
 };
 
 } // namespace dvbdab
