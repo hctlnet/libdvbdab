@@ -164,8 +164,7 @@ void DabStreamProcessor::addService(const TsService& service) {
     }
     services_.push_back(svc);
     muxer_.addService(svc);
-    muxer_.setProgrammeType(svc.sid, svc.rds_pty);
-    updateTraffic();
+    updateRds();
     logos_.serviceAdded(svc.sid);
 }
 
@@ -179,6 +178,7 @@ void DabStreamProcessor::removeService(uint16_t sid) {
         else attachXpadSpi(subch);   // (it goes on for the others)
     }
     muxer_.removeService(sid);
+    updateRds();   // (its RDS stream may belong to another service now)
 }
 
 bool DabStreamProcessor::isStarted(uint8_t subchannel_id) const {
@@ -257,7 +257,8 @@ void DabStreamProcessor::startDabPlus(uint8_t subchannel_id, Subchannel& sub, co
         if (aac_output_ == 2) {
             AacTranscoder* t = subchannels_[subchannel_id].transcoder.get();
             if (t) t->feed(data, len, au_slot, dec->getParams());
-            else muxer_.tick(90000 + au_slot * dec->getRealAuDuration90k());
+            else if (const uint16_t* sid = firstService(subchannel_id))
+                muxer_.tick(*sid, 90000 + au_slot * dec->getRealAuDuration90k());
             return;
         }
 
@@ -393,21 +394,25 @@ void DabStreamProcessor::updateServiceAnnouncements(uint16_t sid, uint16_t suppo
         s.announcement_clusters = clusters;
         changed = true;
     }
-    if (changed) updateTraffic();
+    if (changed) updateRds();
 }
 
 void DabStreamProcessor::setAnnouncements(const std::vector<DABAnnouncement>& list) {
     announcements_ = list;
-    updateTraffic();
+    updateRds();
 }
 
+// What RDS can only say once per programme: the programme type, and the traffic
+// announcements. (The muxer sends those of the first of the services that share
+// a subchannel, and only when they are new.)
+//
 // Traffic announcements (EN 300 401 clause 8.1.6; TS 101 756 table 14: ASu
 // and ASw bit 1, road traffic flash) as RDS TP and TA: TP - the service may
 // be interrupted by them (FIG 0/18) or carries one now; TA - its audio
 // carries one now (FIG 0/19 names its subchannel). A service that one in
 // its cluster may interrupt, carried by another service, has the PI of that
 // one with TA(ON) (EON, group 14B): a receiver can switch over for it.
-void DabStreamProcessor::updateTraffic() {
+void DabStreamProcessor::updateRds() {
     constexpr uint16_t ROAD_TRAFFIC = 1u << 1;
     for (const auto& svc : services_) {
         bool ta = false;
@@ -429,14 +434,18 @@ void DabStreamProcessor::updateTraffic() {
         muxer_.setTraffic(svc.sid, tp, ta);
         if (ta) other.clear();   // (it carries one itself)
         muxer_.setOtherTraffic(svc.sid, other);
+        muxer_.setProgrammeType(svc.sid, svc.rds_pty);
     }
 }
 
 void DabStreamProcessor::updateServicePty(uint16_t sid, uint8_t pty) {
+    bool changed = false;
     for (auto& s : services_) {
-        if (s.sid == sid) s.rds_pty = pty;
+        if (s.sid != sid || s.rds_pty == pty) continue;
+        s.rds_pty = pty;
+        changed = true;
     }
-    muxer_.setProgrammeType(sid, pty);
+    if (changed) updateRds();
 }
 
 void DabStreamProcessor::updateServiceXpadSpi(uint16_t sid, uint8_t type) {

@@ -224,9 +224,10 @@ private:
     std::map<uint64_t, uint32_t> processed_files_;  // carousel and MOT transport id -> hash of the EHB file parsed
     std::set<uint64_t> mot_objects_seen_;            // carousels and transport ids that were logged
 
-    // Announcements on air, and TP/TA of the services from them
+    // The announcements on air, and what RDS says about the services: PTY, and
+    // TP/TA from the announcements
     std::vector<DABAnnouncement> announcements_;
-    void updateTraffic();
+    void updateRds();
 
     // The programme guide in the X-PAD of an audio service
     void attachXpadSpi(uint8_t subchannel_id);

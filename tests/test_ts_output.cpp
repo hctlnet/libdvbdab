@@ -15,6 +15,7 @@
 #include <ctime>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 using namespace dvbdab;
@@ -187,8 +188,9 @@ static std::vector<uint8_t> eti(int fct, const std::vector<std::vector<uint8_t>>
 
 // a superframe of a 24 kbit/s DAB+ subchannel at 48 kHz with SBR (5 frames
 // of 72 bytes, 3 AUs); flags: the byte with dac_rate, sbr_flag,
-// aac_channel_mode and ps_flag
-static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags) {
+// aac_channel_mode and ps_flag; pad: the PAD of the first AU, in a data
+// stream element at its start
+static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags, const std::vector<uint8_t>& pad = {}) {
     const size_t fs = 72, audio = fs * 5 - 3 * 10;
     std::vector<uint8_t> sf(fs * 5, 0);
     sf[2] = flags;
@@ -199,6 +201,11 @@ static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags) {
     for (int i = 0; i < 3; i++) {
         size_t len = start[i + 1] - start[i];
         for (size_t k = 0; k + 2 < len; k++) sf[start[i] + k] = fill;
+        if (i == 0 && !pad.empty()) {
+            sf[start[0]] = 0x80;
+            sf[start[0] + 1] = static_cast<uint8_t>(pad.size());
+            std::copy(pad.begin(), pad.end(), sf.begin() + static_cast<long>(start[0]) + 2);
+        }
         uint16_t c = crc16_ccitt_xor(sf.data() + start[i], len - 2);
         sf[start[i] + len - 2] = c >> 8;
         sf[start[i] + len - 1] = c & 0xFF;
@@ -208,6 +215,23 @@ static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags) {
     sf[0] = crc >> 8;
     sf[1] = crc & 0xFF;
     return sf;
+}
+
+// a dynamic label of up to 16 characters as the PAD of one AU: X-PAD with a
+// contents indicator list (type 2, 24 bytes), written back to front, and F-PAD
+static std::vector<uint8_t> label_pad(const std::string& text) {
+    std::vector<uint8_t> group = {static_cast<uint8_t>(0x60 | (text.size() - 1)), 0x00};   // the one segment, EBU Latin
+    group.insert(group.end(), text.begin(), text.end());
+    const uint16_t c = crc16_ccitt_xor(group.data(), group.size());
+    group.push_back(c >> 8);
+    group.push_back(c & 0xFF);
+    std::vector<uint8_t> field = {5 << 5 | 2, 0x00};
+    field.insert(field.end(), group.begin(), group.end());
+    field.resize(26, 0);
+    std::vector<uint8_t> pad(field.rbegin(), field.rend());
+    pad.push_back(0x20);   // variable X-PAD
+    pad.push_back(0x02);   // with a contents indicator list
+    return pad;
 }
 
 static void add_services(DabStreamProcessor& p, int n) {
@@ -719,6 +743,76 @@ int main() {
         p.setWantedPids(nullptr, -1);
         run(p, 1, 2);
         check(times("COVER-TWO") > 0, "from taken to all taken the slide stays");
+    }
+
+    {
+        // two services on one subchannel share the RDS as they share the audio:
+        // it says what the first of them is, and goes on when that one leaves
+        DabStreamProcessor p;
+        Checker c;
+        std::vector<uint8_t> rds;
+        p.setOutput([&](const uint8_t* d, size_t n) {
+            c.feed(d, n);
+            for (size_t o = 0; o + 188 <= n; o += 188) {
+                const uint8_t* t = d + o;
+                size_t pl = (t[3] & 0x20) ? 5 + t[4] : 4;
+                if (((t[1] & 0x1F) << 8 | t[2]) == 0x1107 && pl < 188) rds.insert(rds.end(), t + pl, t + 188);
+            }
+        });
+        p.setEnsemble(0x1234, "Test Ensemble", "Test Ensemble");
+        for (int i = 0; i < 2; i++) {
+            TsService sv{};
+            sv.sid = static_cast<uint16_t>(0x1000 + i);
+            sv.pmt_pid = 0x107;
+            sv.audio_pid = 0x1007;
+            sv.rds_pid = 0x1107;
+            sv.name = "Service " + std::to_string(i);
+            sv.dabplus = true;
+            sv.subchannel_id = 0;
+            sv.bitrate = 24;
+            sv.rds_pty = i ? 10 : 1;
+            sv.announcement_support = i ? 0x0002 : 0x0004;   // the second one: road traffic
+            p.addService(sv);
+        }
+        p.startAllServices();
+        int fct = 0;
+        size_t audio = 0;
+        // (the station repeats its label, a slide came once)
+        auto play = [&](int seconds) {
+            rds.clear();
+            const size_t before = c.pes[0x1007];
+            for (int i = 0; i < seconds * 1000 / 120; i++) {
+                const auto sf = superframe(static_cast<uint8_t>(0x40 + i % 16), 0x70, label_pad("On air: Music"));
+                for (int k = 0; k < 5; k++) {
+                    const auto f = eti(fct++ % 250, {std::vector<uint8_t>(sf.begin() + k * 72, sf.begin() + k * 72 + 72)});
+                    p.feedEtiFrame(f.data(), f.size());
+                }
+            }
+            audio = c.pes[0x1007] - before;
+        };
+        auto times = [&](const std::vector<uint8_t>& what) {
+            int n = 0;
+            for (auto it = rds.begin(); (it = std::search(it, rds.end(), what.begin(), what.end())) != rds.end(); ++it) n++;
+            return n;
+        };
+        const std::string text = "On air: Music", mark = "COVER";
+        const std::vector<uint8_t> label(text.begin(), text.end()), cover(mark.begin(), mark.end());
+        // UECP: programme type (element 0x07), TA/TP (element 0x03: TP is bit 1)
+        const std::vector<uint8_t> type_0 = {0x04, 0x07, 0x00, 0x00, 1}, type_1 = {0x04, 0x07, 0x00, 0x00, 10},
+                                   tp = {0x04, 0x03, 0x00, 0x00, 0x02};
+        play(2);
+        std::vector<uint8_t> image(400, 0x20);
+        std::copy(mark.begin(), mark.end(), image.begin() + 60);
+        p.getMuxer().setSlide(0x1000, image.data(), image.size());
+        play(60);
+        check(times(label) > 0 && times(cover) > 0 && times(type_0) > 0 && !times(type_1) && !times(tp),
+              "two services on one subchannel: one RDS, with programme type and TP of the first");
+        p.removeService(0x1000);
+        play(60);
+        check(times(label) > 0 && times(cover) > 0 && !times(type_0) && times(type_1) > 0 && times(tp) > 0,
+              "the first one leaves: label and slide go on, programme type and TP are those of the second");
+        // (1500 AUs in a minute, two in a PES)
+        check(audio >= 749 && c.bad_crc == 0 && c.cc_errors == 0 && c.pts_back == 0, "and so does the audio, without a gap in the TS");
     }
 
     if (AacTranscoder::available()) {

@@ -386,8 +386,8 @@ endforeach()
 # ----------------------------------------------------------------------------
 if(NOT DVBDAB_FUZZ)
 
-foreach(t test_edi_input test_eti_input test_ts_inputs test_dabplus_decoder test_pad_rds test_ts_output test_mot
-          test_guide test_data_limits test_ensemble_changes test_logos test_no_fic test_scanner_clock)
+foreach(t test_edi_input test_eti_input test_ts_inputs test_dabplus_decoder test_pad_rds test_ts_output test_ts_muxer
+          test_mot test_guide test_data_limits test_ensemble_changes test_logos test_no_fic test_scanner_clock)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} dvbdab)
     add_test(NAME ${t} COMMAND ${t})
