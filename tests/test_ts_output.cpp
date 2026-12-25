@@ -750,6 +750,42 @@ int main() {
         // holds some; to faad2 an AU without a channel is an error, which is silence as well
         check(last > 90000 * 208 / 10 && last <= 90000 * 21 && t.getSilentAus() + t.getDecodeErrors() == 50,
               "AUs without sound are silence of their length: the audio after them keeps its time");
+
+        // A run of AUs the decoder refuses, as a subchannel that is not AAC has them. (A decoder
+        // that is behind by an AU must not give more samples than there were AUs.)
+        for (const bool sbr : {false, true}) {
+            int64_t end = 0, slot = 0, jumps = 0;
+            AacTranscoder r(64, [&](const uint8_t*, size_t, int64_t pts) {
+                if (end && std::abs(pts - end) > 1) jumps++;
+                end = pts + 1920;   // 1024 samples at 48 kHz
+            });
+            DabPlusParams pr{};
+            pr.dac_rate = 1;
+            pr.sbr_flag = sbr;
+            uint32_t x = 1;
+            auto feed = [&](int count, bool good) {
+                for (int i = 0; i < count; i++) {
+                    std::vector<uint8_t> au = sound;
+                    if (!good) {
+                        au.resize(200);
+                        for (size_t k = 7; k < au.size(); k++) au[k] = static_cast<uint8_t>((x = x * 1103515245 + 12345) >> 16);
+                        au[7] = 0x9F;
+                    }
+                    r.feed(au.data(), au.size(), slot++, pr);
+                }
+            };
+            const auto behind = [&] { return 90000 + slot * (sbr ? 3600 : 1800) - end; };   // of the AUs that came
+            feed(200, true);
+            const int64_t at_first = behind();
+            feed(1500, false);
+            const int64_t after_run = behind();
+            const size_t refused = r.getDecodeErrors();
+            feed(200, true);
+            check(refused > 100 && at_first >= 0 && at_first < 18000 && after_run >= 0 && after_run < 18000 && behind() >= 0 &&
+                      behind() < 18000 && !jumps && r.getDecodeErrors() == refused,
+                  sbr ? "a long run of AUs that do not decode takes as long as the AUs (with SBR)"
+                      : "a long run of AUs that do not decode takes as long as the AUs");
+        }
     }
 
     {

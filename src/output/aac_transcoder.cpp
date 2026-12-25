@@ -69,12 +69,12 @@ struct AacTranscoder::Impl {
     AVPacket* pkt = nullptr;
     std::array<uint8_t, 8> asc{};   // the AudioSpecificConfig the decoder was opened with
     int asc_len = 0;
-    int expect_channels = 0;
-    bool fresh = true;              // nothing decoded since the decoder was opened
-    bool failed = false;            // the last AU did not decode
-    int rate = 0;                   // output sampling rate
-    int channels = 0;               // output channels
+    int out_rate = 0;               // output rate and channels as the superframes announce them
+    int out_channels = 0;
+    int rate = 0;                   // and as the decoder delivers them: those of the encoder
+    int channels = 0;
     int au_samples = 0;             // samples (per channel) of an AU at the output rate
+    int64_t owed = 0;               // samples of the AUs so far that are not in the FIFO yet
     int64_t next_slot = -1;         // the AU slot expected next
     int64_t next_pts = 0;           // sample number of the next sample into the encoder
     std::vector<std::vector<float>> fifo;   // per channel, waiting for a frame
@@ -85,8 +85,7 @@ struct AacTranscoder::Impl {
 
     void close() {
         close_decoder();
-        fresh = true;
-        failed = false;
+        owed = 0;
         if (enc) avcodec_free_context(&enc);
         av_frame_free(&frame);
         av_packet_free(&pkt);
@@ -101,22 +100,17 @@ struct AacTranscoder::Impl {
     }
 
     bool start(const DabPlusParams& p);
-    bool open_decoder(const uint8_t* asc, int asc_len, int out_rate, int core_rate, int expect_channels);
+    bool open_decoder();
     void close_decoder();
-    // the decoder anew, after AUs were lost or one did not decode: SBR and PS
-    // code their envelopes as a difference to the frame before (and the
-    // transform overlaps it), so an AU after a gap decoded on the state of
-    // the frame before the gap gives levels far beyond full scale. What the
-    // decoder held back becomes silence of its length
-    bool restart_decoder();
-    int out_rate_ = 0, core_rate_ = 0;
-    // one AU (without its ADTS header): its PCM into the FIFO
-    enum class Decoded {
-        Sound,      // what it gave is in the FIFO (faad2: of the AU before; nothing of the first one)
-        None,       // it was taken, but has no sound
-        Failed,
-    };
-    Decoded decode(const uint8_t* au, size_t len);
+    // One AU (without its ADTS header): the PCM the decoder gives for it goes into the
+    // FIFO. False if it does not decode.
+    bool decode(const uint8_t* au, size_t len);
+    // How much a decoder may owe without having failed: faad2 returns an AU only with
+    // the next one, FFmpeg returns each at once (its delay is inside the frame)
+    int64_t kept_back() const;
+    // Puts this many samples into the FIFO, but no more than the AUs that came still
+    // have to give: whatever the decoder does, the output does not run ahead of them.
+    size_t take(size_t frames);
     void push_pcm(const float* pcm, size_t frames, int ch);
     void push_planar(const float* const* pcm, size_t frames, int ch);
     void push_silence(int64_t frames);
@@ -129,7 +123,7 @@ struct AacTranscoder::Impl {
 bool AacTranscoder::Impl::start(const DabPlusParams& p) {
     close();
     params = p;
-    int out_rate = p.dac_rate ? 48000 : 32000;
+    out_rate = p.dac_rate ? 48000 : 32000;
     int core_rate = p.sbr_flag ? out_rate / 2 : out_rate;
     bool ps = p.sbr_flag && p.ps_flag;
     int core_channels = (p.aac_channel_mode && !ps) ? 2 : 1;
@@ -155,10 +149,8 @@ bool AacTranscoder::Impl::start(const DabPlusParams& p) {
 
     asc_len = (b.n + 7) / 8;
     std::copy(cfg, cfg + asc_len, asc.begin());
-    expect_channels = (p.aac_channel_mode || ps) ? 2 : 1;
-    out_rate_ = out_rate;
-    core_rate_ = core_rate;
-    if (!open_decoder(cfg, asc_len, out_rate, core_rate, expect_channels)) {
+    out_channels = (p.aac_channel_mode || ps) ? 2 : 1;
+    if (!open_decoder()) {
         close();
         return false;
     }
@@ -214,7 +206,7 @@ bool AacTranscoder::Impl::start(const DabPlusParams& p) {
 #ifdef DVBDAB_DECODER_FAAD2
 
 // faad2 with the AudioSpecificConfig: it says the output rate and channels
-bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int, int, int) {
+bool AacTranscoder::Impl::open_decoder() {
     dec = NeAACDecOpen();
     NeAACDecConfigurationPtr conf = NeAACDecGetCurrentConfiguration(dec);
     conf->outputFormat = FAAD_FMT_FLOAT;
@@ -222,7 +214,7 @@ bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int, int
     NeAACDecSetConfiguration(dec, conf);
     unsigned long r = 0;
     unsigned char ch = 0;
-    if (NeAACDecInit2(dec, const_cast<uint8_t*>(asc), static_cast<unsigned long>(asc_len), &r, &ch) < 0 ||
+    if (NeAACDecInit2(dec, asc.data(), static_cast<unsigned long>(asc_len), &r, &ch) < 0 ||
         r == 0 || ch == 0 || ch > 2) {
         LOG_WARN(DABPLUS, "transcoder: faad2 does not take the subchannel (rate " << r
                  << ", channels " << (int)ch << ")");
@@ -238,15 +230,14 @@ void AacTranscoder::Impl::close_decoder() {
     dec = nullptr;
 }
 
-AacTranscoder::Impl::Decoded AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
-    const bool first = fresh;
-    fresh = false;
+int64_t AacTranscoder::Impl::kept_back() const { return au_samples; }
+
+bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
     NeAACDecFrameInfo fi;
     void* pcm = NeAACDecDecode(dec, &fi, const_cast<uint8_t*>(au), static_cast<unsigned long>(len));
-    if (fi.error || (fi.samples && !pcm)) return Decoded::Failed;
-    if (fi.samples == 0 || fi.channels == 0) return first ? Decoded::Sound : Decoded::None;
-    push_pcm(static_cast<const float*>(pcm), fi.samples / fi.channels, fi.channels);
-    return Decoded::Sound;
+    if (fi.error || (fi.samples && !pcm)) return false;
+    if (fi.samples && fi.channels) push_pcm(static_cast<const float*>(pcm), fi.samples / fi.channels, fi.channels);
+    return true;
 }
 
 #else
@@ -255,7 +246,7 @@ AacTranscoder::Impl::Decoded AacTranscoder::Impl::decode(const uint8_t* au, size
 // container gives it): 960-sample frames with SBR and PS from FFmpeg 9.0 on
 // (the build asks for libavcodec 63). It puts out what the configuration says
 // - the output rate, stereo for PS - which the encoder is opened for
-bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int out_rate, int, int expect_channels) {
+bool AacTranscoder::Impl::open_decoder() {
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
     if (!codec || !(dec = avcodec_alloc_context3(codec))) {
         LOG_WARN(DABPLUS, "transcoder: no AAC decoder in libavcodec");
@@ -263,7 +254,7 @@ bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int out_
     }
     dec->extradata = static_cast<uint8_t*>(av_mallocz(static_cast<size_t>(asc_len) + AV_INPUT_BUFFER_PADDING_SIZE));
     if (!dec->extradata) return false;
-    std::copy(asc, asc + asc_len, dec->extradata);
+    std::copy(asc.begin(), asc.begin() + asc_len, dec->extradata);
     dec->extradata_size = asc_len;
     dec->request_sample_fmt = AV_SAMPLE_FMT_FLTP;
     dec->thread_count = 1;
@@ -275,7 +266,7 @@ bool AacTranscoder::Impl::open_decoder(const uint8_t* asc, int asc_len, int out_
     dpkt = av_packet_alloc();
     if (!dframe || !dpkt) return false;
     rate = out_rate;
-    channels = expect_channels;
+    channels = out_channels;
     return true;
 }
 
@@ -285,16 +276,15 @@ void AacTranscoder::Impl::close_decoder() {
     av_packet_free(&dpkt);
 }
 
-AacTranscoder::Impl::Decoded AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
-    fresh = false;
-    if (av_new_packet(dpkt, static_cast<int>(len)) < 0) return Decoded::Failed;
+int64_t AacTranscoder::Impl::kept_back() const { return 0; }
+
+bool AacTranscoder::Impl::decode(const uint8_t* au, size_t len) {
+    if (av_new_packet(dpkt, static_cast<int>(len)) < 0) return false;
     std::copy(au, au + len, dpkt->data);
     int r = avcodec_send_packet(dec, dpkt);
     av_packet_unref(dpkt);
-    if (r < 0) return Decoded::Failed;
-    Decoded result = Decoded::None;
+    if (r < 0) return false;
     while (avcodec_receive_frame(dec, dframe) == 0) {
-        result = Decoded::Sound;
         int ch = dframe->ch_layout.nb_channels;
         if (dframe->format == AV_SAMPLE_FMT_FLTP && ch > 0 && dframe->sample_rate == rate) {
             push_planar(reinterpret_cast<const float* const*>(dframe->extended_data),
@@ -308,31 +298,22 @@ AacTranscoder::Impl::Decoded AacTranscoder::Impl::decode(const uint8_t* au, size
                          << " Hz: silence");
                 other_format = true;
             }
-            push_silence(au_samples);
         }
         av_frame_unref(dframe);
     }
-    return result;
-}
-
-#endif
-
-bool AacTranscoder::Impl::restart_decoder() {
-#ifdef DVBDAB_DECODER_FAAD2
-    // faad2 puts an AU out with the next one: it holds the last AU it took
-    bool held = !fresh;
-#else
-    // FFmpeg puts each AU out at once (its delay is inside the frame)
-    bool held = false;
-#endif
-    close_decoder();
-    fresh = true;
-    if (!open_decoder(asc.data(), asc_len, out_rate_, core_rate_, expect_channels)) return false;
-    if (held) push_silence(au_samples);
     return true;
 }
 
+#endif
+
+size_t AacTranscoder::Impl::take(size_t frames) {
+    frames = static_cast<size_t>(std::min(static_cast<int64_t>(frames), owed));
+    owed -= static_cast<int64_t>(frames);
+    return frames;
+}
+
 void AacTranscoder::Impl::push_planar(const float* const* pcm, size_t frames, int ch) {
+    frames = take(frames);
     for (int c = 0; c < channels; c++) {
         auto& f = fifo[c];
         const float* in = pcm[std::min(c, ch - 1)];
@@ -341,6 +322,7 @@ void AacTranscoder::Impl::push_planar(const float* const* pcm, size_t frames, in
 }
 
 void AacTranscoder::Impl::push_pcm(const float* pcm, size_t frames, int ch) {
+    frames = take(frames);
     for (int c = 0; c < channels; c++) {
         auto& f = fifo[c];
         size_t at = f.size();
@@ -352,8 +334,8 @@ void AacTranscoder::Impl::push_pcm(const float* pcm, size_t frames, int ch) {
 
 void AacTranscoder::Impl::push_silence(int64_t frames) {
     if (frames <= 0) return;
-    for (auto& f : fifo)
-        f.resize(f.size() + static_cast<size_t>(frames), 0.0f);
+    const size_t n = take(static_cast<size_t>(frames));
+    for (auto& f : fifo) f.resize(f.size() + n, 0.0f);
 }
 
 // a frame of the encoder for each frame_size samples there are
@@ -440,29 +422,29 @@ void AacTranscoder::feed(const uint8_t* adts, size_t len, int64_t au_slot, const
     }
     m.next_slot = au_slot + 1;
 
-    // after a gap, or an AU that did not decode, the decoder starts anew (see
-    // restart_decoder); the silence of the lost AUs comes before this one
-    if ((lost > 0 || m.failed) && !m.restart_decoder()) {
+    // SBR and PS code their envelopes as a difference to the AU before, and the transform
+    // overlaps with it. Decoded on the state from before a gap, an AU gives levels far
+    // beyond full scale. A new decoder therefore takes over after lost AUs, and after one
+    // that did not decode. What the old one still owes becomes silence, like the lost AUs.
+    if (lost > 0) {
+        silent_aus_ += static_cast<size_t>(lost);
+        m.owed += lost * m.au_samples;
+        m.push_silence(m.owed);
+        m.close_decoder();
+    }
+    if (!m.dec && !m.open_decoder()) {
         m.close();
         return;
     }
-    m.failed = false;
-    if (lost > 0) {
-        silent_aus_ += lost;
-        m.push_silence(lost * m.au_samples);
-    }
-    switch (m.decode(adts + hl, len - hl)) {
-    case Impl::Decoded::Sound:
-        break;
-    case Impl::Decoded::None:   // its length all the same: what follows keeps its time
-        silent_aus_++;
-        m.push_silence(m.au_samples);
-        break;
-    case Impl::Decoded::Failed:
+    m.owed += m.au_samples;
+    if (!m.decode(adts + hl, len - hl)) {
         decode_errors_++;
-        m.push_silence(m.au_samples);
-        m.failed = true;
-        break;
+        m.push_silence(m.owed);
+        m.close_decoder();
+    } else if (m.owed > m.kept_back()) {
+        // an AU without sound still has its length, so what follows keeps its time
+        silent_aus_++;
+        m.push_silence(m.owed - m.kept_back());
     }
     m.encode_ready();
 }
