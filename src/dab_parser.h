@@ -19,9 +19,9 @@
  * - FIG 0/5: Service component language
  * - FIG 0/9: Country, LTO and international table
  * - FIG 0/10: Date and time
+ * - FIG 0/13: User application information (the programme guide)
  * - FIG 0/17: Programme type
- * - FIG 0/8: Service component linkage
- * - FIG 0/13: User application information (EPG detection)
+ * - FIG 0/18, 0/19: Announcement support, announcements on air
  * - FIG 1/0: Ensemble label
  * - FIG 1/1: Service label
  *
@@ -145,9 +145,6 @@ public:
         return true;
     }
 
-    /// Get EPG subchannel(s) detected from FIG 0/13 + FIG 0/8
-    const std::vector<int>& get_epg_subchannels() const { return epg_subchannels_; }
-
 private:
     void process_fic(const uint8_t* fic_data, int fic_len, int mode_id);
     void process_fib(const uint8_t* fib);
@@ -172,20 +169,9 @@ private:
     struct ServiceInfo {
         uint32_t sid;
         int primary_subch;
-        int secondary_subch;
     };
     std::map<uint32_t, ServiceInfo> service_map_;
     static constexpr size_t MAX_SERVICES = 253;   // as many as the PAT of a TS has room for
-
-    struct PacketModeInfo {
-        int subchid;
-        int packet_addr;
-        int dscty;
-        bool dg_flag;
-    };
-    std::map<int, PacketModeInfo> packet_mode_map_;
-
-    std::vector<int> epg_subchannels_;
 
     std::map<uint32_t, std::string> service_labels_;
     std::string ensemble_label_;

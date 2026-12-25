@@ -448,7 +448,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
         }
 
         case 17: {
-            // FIG 0/17 - Programme Type (of the services of this ensemble)
+            // FIG 0/17 - Programme Type
             if (pd || oe) return;
             int pos = 0;
             while (pos + 4 <= len) {
@@ -550,7 +550,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 ServiceInfo info;
                 info.sid = sid;
                 info.primary_subch = -1;
-                info.secondary_subch = -1;
 
                 for (int i = 0; i < num_components && pos + 2 <= len; i++) {
                     int tmid = (data[pos] >> 6) & 0x03;
@@ -583,11 +582,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                                      << " ASCTy=" << ascty << " (pending)");
                         }
 
-                        if (primary && info.primary_subch < 0) {
-                            info.primary_subch = subchid;
-                        } else if (info.secondary_subch < 0) {
-                            info.secondary_subch = subchid;
-                        }
+                        if (primary && info.primary_subch < 0) info.primary_subch = subchid;
                     } else if (tmid == 1) {
                         int dscty = data[pos] & 0x3F;
                         int subchid = (data[pos + 1] >> 2) & 0x3F;
@@ -614,38 +609,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                              << " subch=" << std::dec << info.primary_subch
                              << " total=" << service_map_.size());
                 }
-            }
-            break;
-        }
-
-        case 3: {
-            // FIG 0/3 - Service Component in Packet Mode
-            int pos = 0;
-            while (pos + 5 <= len) {
-                int scid = ((data[pos] & 0x0F) << 8) | data[pos + 1];
-                pos += 2;
-
-                int scca_flag = (data[pos] >> 4) & 0x01;
-                int dg_flag = (data[pos] >> 3) & 0x01;
-                pos++;
-
-                int dscty = data[pos] & 0x3F;
-                pos++;
-
-                int subchid = data[pos] & 0x3F;
-                pos++;
-
-                if (scca_flag && pos + 2 <= len) {
-                    pos += 2;
-                }
-
-                LOG_DEBUG(FIC, "FIG 0/3: SCId=" << scid
-                         << " -> SubChId=" << subchid
-                         << " DSCTy=" << dscty
-                         << " DG=" << dg_flag
-                         << " (packet mode data)");
-
-                packet_mode_map_[scid] = {subchid, 0, dscty, dg_flag != 0};
             }
             break;
         }
@@ -705,9 +668,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                              << " (" << ua_name << ")"
                              << " len=" << ua_len);
 
-                    if (ua_type == 0x007 && ua_data && ua_len >= 2) {
-                        LOG_INFO(FIC, "  -> EPG/SPI data service detected!");
-                    }
                     // the programme guide (SPI, user application 7) in the
                     // X-PAD of the audio of a programme service (clause
                     // 6.3.6): CA flag, CAOrg flag, Rfu, X-PAD application
@@ -772,52 +732,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 if (it == announcements_.end() || it->second.types != asw || it->second.subchannel_id != subch)
                     announcement_revision_++;
                 announcements_[cluster] = {asw, subch, fic_frame_};
-            }
-            break;
-        }
-
-        case 8: {
-            // FIG 0/8 - Service Component Global Definition
-            int pos = 0;
-            while (pos < len) {
-                uint32_t sid;
-                if (pd) {
-                    if (pos + 4 > len) break;
-                    sid = ((uint32_t)data[pos] << 24) | ((uint32_t)data[pos + 1] << 16) |
-                          ((uint32_t)data[pos + 2] << 8) | data[pos + 3];
-                    pos += 4;
-                } else {
-                    if (pos + 2 > len) break;
-                    sid = (data[pos] << 8) | data[pos + 1];
-                    pos += 2;
-                }
-
-                if (pos >= len) break;
-                int ext_flag = (data[pos] >> 7) & 0x01;
-                int scids = data[pos] & 0x0F;
-                pos++;
-
-                if (pos >= len) break;
-                int ls_flag = (data[pos] >> 7) & 0x01;
-
-                if (ls_flag == 0) {
-                    int subchid = data[pos] & 0x3F;
-                    LOG_DEBUG(FIC, "FIG 0/8: SID=0x" << std::hex << sid << std::dec
-                             << " SCIdS=" << scids
-                             << " -> SubChId=" << subchid << " (MSC)");
-                    pos++;
-                } else {
-                    if (pos + 1 >= len) break;
-                    int scid = ((data[pos] & 0x0F) << 8) | data[pos + 1];
-                    LOG_DEBUG(FIC, "FIG 0/8: SID=0x" << std::hex << sid << std::dec
-                             << " SCIdS=" << scids
-                             << " -> SCId=" << scid << " (long form)");
-                    pos += 2;
-                }
-
-                if (ext_flag && pos < len) {
-                    pos++;
-                }
             }
             break;
         }

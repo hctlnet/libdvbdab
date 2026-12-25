@@ -119,9 +119,6 @@ public:
     // Check if parser has received any useful data
     bool has_data() const;
 
-    // Get EPG subchannel(s) detected from FIG 0/13
-    const std::vector<int>& get_epg_subchannels() const { return fic_parser_.get_epg_subchannels(); }
-
     // Set callback for ETI frames
     void setEtiCallback(EtiFrameCallback cb) { eti_callback_ = std::move(cb); }
 
