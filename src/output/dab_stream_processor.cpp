@@ -565,13 +565,17 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
     if (len < 12) return;
 
     // FCT (0..249): the frame number, a gap is a lost frame. The same FCT
-    // again is the same frame again.
+    // again is the same frame again, and one a few numbers back is a frame that
+    // comes late because the network changed the order of the AF packets: the
+    // audio has gone on without it. A larger step back is taken for a gap of up
+    // to six seconds, because after a loss of that length it looks the same.
+    constexpr int LATE_FRAMES = 8;
     int fct = eti_ni[4];
     if (fct >= 250) {
         frame_no_++;
     } else if (last_fct_ >= 0) {
         int d = (fct - last_fct_ + 250) % 250;
-        if (d == 0) return;
+        if (d == 0 || d >= 250 - LATE_FRAMES) return;
         frame_no_ += d;
         eti_frames_lost_ += static_cast<size_t>(d - 1);
     }

@@ -746,6 +746,35 @@ int main() {
     }
 
     {
+        // Frames that come twice, in the wrong order or not at all: the time line is
+        // that of the frame counter. (A late frame is lost, the audio has gone on.)
+        DabStreamProcessor p;
+        Checker c;
+        p.setOutput([&](const uint8_t* d, size_t n) { c.feed(d, n); });
+        add_services(p, 1);
+        const int frames = 5000;   // two minutes
+        size_t lost = 0;
+        std::vector<int> order;
+        for (int i = 0; i < frames; i++) {
+            if (i % 100 == 40) order.push_back(i);                                          // twice
+            if (i % 100 == 60) { order.push_back(i + 1); order.push_back(i++); lost++; }     // two in the wrong order
+            else if (i % 100 == 80) lost++;                                                  // lost
+            else order.push_back(i);
+        }
+        for (int i : order) {
+            std::vector<uint8_t> mp2(192, 0x11);
+            if (i % 2 == 0) { mp2[0] = 0xFF; mp2[1] = 0xF5; mp2[2] = 0x84; mp2[3] = 0x00; }
+            else mp2[190] = mp2[191] = 0;
+            const auto f = eti(i % 250, {mp2});
+            p.feedEtiFrame(f.data(), f.size());
+        }
+        // (the first PTS is a second, a frame of 24 ms 2160 ticks)
+        const int64_t length = c.last_pts[0x1000] - 90000;
+        check(p.getEtiFramesLost() == lost && c.pts_back == 0 && length > (frames - 10) * 2160LL && length < frames * 2160LL,
+              "frames that come twice, late or not at all do not move the time line");
+    }
+
+    {
         // two services on one subchannel share the RDS as they share the audio:
         // it says what the first of them is, and goes on when that one leaves
         DabStreamProcessor p;
