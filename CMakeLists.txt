@@ -90,7 +90,7 @@ add_library(dvbdab STATIC
     src/utils/rs_dabplus.cpp
     src/ts_scanner.cpp
     src/dvbdab_c.cpp
-    src/etina_pipeline.cpp
+    src/eti_input.cpp
 )
 target_include_directories(dvbdab PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -214,12 +214,6 @@ add_executable(test_ip_checks
     src/logging.cpp
 )
 
-# Test the E1 sync search of the ETI-NA pipeline
-add_executable(test_etina_sync
-    tests/test_etina_sync.cpp
-    src/etina_pipeline.cpp
-)
-
 # Test DabStreamProcessor (full pipeline)
 add_executable(test_stream_processor
     tests/test_stream_processor.cpp
@@ -309,11 +303,11 @@ add_executable(test_ts_scanner
 )
 target_link_libraries(test_ts_scanner dvbdab)
 
-# Test ETI-NA pipeline - modular E1 to ETI-NI conversion
-add_executable(test_etina_pipeline
-    tests/test_etina_pipeline.cpp
-    src/etina_pipeline.cpp
+# Show the ETI frames of an ETI-NA or TS NI PID of a capture
+add_executable(test_eti_frames
+    tests/test_eti_frames.cpp
 )
+target_link_libraries(test_eti_frames dvbdab)
 
 # Test ETI-NA C API streamer
 add_executable(test_etina_streamer
@@ -401,14 +395,13 @@ endforeach()
 # ----------------------------------------------------------------------------
 if(NOT DVBDAB_FUZZ)
 
-foreach(t test_edi_input test_dabplus_decoder test_pad_rds test_ts_output test_data_limits test_ensemble_changes
-          test_logos test_no_fic test_scanner_clock)
+foreach(t test_edi_input test_eti_input test_ts_inputs test_dabplus_decoder test_pad_rds test_ts_output test_data_limits
+          test_ensemble_changes test_logos test_no_fic test_scanner_clock)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} dvbdab)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
 add_test(NAME test_ip_checks COMMAND test_ip_checks)
-add_test(NAME test_etina_sync COMMAND test_etina_sync)
 
 # With a capture (not in the repository): -DDVBDAB_TEST_CAPTURE=<an MPE
 # capture of an EDI ensemble, PID 3000>; without it the test is skipped
@@ -457,7 +450,7 @@ install(FILES
     src/dab_parser.h
     src/dab_stream_parser.h
     src/logging.h
-    src/etina_pipeline.hpp
+    src/eti_input.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dvbdab
 )
 

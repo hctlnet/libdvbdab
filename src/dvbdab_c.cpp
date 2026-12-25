@@ -3,7 +3,7 @@
  */
 #include <dvbdab/dvbdab_c.h>
 #include <dvbdab/ts_scanner.hpp>
-#include "etina_pipeline.hpp"
+#include "eti_input.hpp"
 #include "logging.h"
 #include "dab_parser.h"
 #include "dab_tables.hpp"
@@ -204,68 +204,26 @@ void dvbdab_results_free(dvbdab_results_t *results)
 } // extern "C" - pause for C++ helpers
 
 /* ============================================================================
- * ETI-NA Streaming Implementation
+ * TS input of a streamer (ETI-NA, TS NI)
  * ============================================================================ */
 
 #include "utils/byte_utils.hpp"
 
-// Use TS constants and helpers from dvbdab namespace
 using dvbdab::TS_PACKET_SIZE;
-using dvbdab::TS_HEADER_SIZE;
 using dvbdab::ts_get_pid;
-using dvbdab::ts_has_payload;
-using dvbdab::ts_has_adaptation;
-using dvbdab::ts_payload_start;
 
-// Local helpers not in byte_utils.hpp
-static inline bool ts_is_sync(const uint8_t* ts) { return ts[0] == 0x47; }
-
-// TS payload extraction with length output (unique to this file)
-static inline const uint8_t* ts_get_payload_with_len(const uint8_t* ts, size_t* payload_len) {
-    if (!ts_has_payload(ts)) {
-        *payload_len = 0;
-        return nullptr;
-    }
-    size_t offset = TS_HEADER_SIZE;
-    if (ts_has_adaptation(ts)) {
-        offset += 1 + ts[4];  // AF length byte + AF data
-    }
-    if (offset >= TS_PACKET_SIZE) {
-        *payload_len = 0;
-        return nullptr;
-    }
-    *payload_len = TS_PACKET_SIZE - offset;
-    return &ts[offset];
-}
-
-// Generic TS packet processor - extracts payloads from matching PID
-// Callback signature: void(const uint8_t* payload, size_t payload_len, bool pusi)
-// Returns number of bytes consumed from buffer
+// Hands every complete TS packet of the PID in the buffer to the callback.
+// Returns how many bytes of the buffer are done with.
 template<typename Callback>
-static size_t process_ts_payloads(std::vector<uint8_t>& ts_buffer, uint16_t target_pid, Callback&& callback) {
+static size_t process_ts_packets(const std::vector<uint8_t>& ts_buffer, uint16_t target_pid, Callback&& callback) {
     size_t offset = 0;
     while (offset + TS_PACKET_SIZE <= ts_buffer.size()) {
         const uint8_t* ts = ts_buffer.data() + offset;
-
-        // Find sync byte (handle lost sync)
-        if (!ts_is_sync(ts)) {
-            offset++;
+        if (ts[0] != 0x47) {
+            offset++;   // no packet starts here, look for the next sync byte
             continue;
         }
-
-        if (ts_get_pid(ts) != target_pid) {
-            offset += TS_PACKET_SIZE;
-            continue;
-        }
-
-        size_t payload_len;
-        const uint8_t* payload = ts_get_payload_with_len(ts, &payload_len);
-        if (!payload || payload_len == 0) {
-            offset += TS_PACKET_SIZE;
-            continue;
-        }
-
-        callback(payload, payload_len, ts_payload_start(ts));
+        if (ts_get_pid(ts) == target_pid) callback(ts);
         offset += TS_PACKET_SIZE;
     }
     return offset;
@@ -293,20 +251,12 @@ struct dvbdab_streamer {
     dvbdab_ts_output_cb output_cb;
     void* output_opaque;
 
-    // ETI-NA modular pipeline state
-    EtinaPipelineState etina_pipeline;
-    bool etina_detected{false};  // True once pipeline is producing ETI frames
-    int etina_bad_frames{0};     // frames with a wrong header in a row
-    bool etina_resync{false};    // search the E1 sync anew after this feed
-    uint64_t etina_resyncs{0};   // how often that was done
+    // ETI-NA and TS NI: makes ETI frames of the TS packets of the PID
+    std::unique_ptr<EtiInput> eti_input;
 
-    // Partial TS packet buffer for ETI-NA/TSNI (handles unaligned input chunks)
+    // The part of a TS packet left over from the last call, because the caller's
+    // chunks need not end where a packet ends
     std::vector<uint8_t> ts_buffer;
-
-    // TSNI (TS NI V.11) state
-    std::vector<uint8_t> tsni_frame_buffer;  // Frame accumulation buffer
-    bool tsni_detected{false};  // True once TSNI is producing ETI frames
-    static constexpr size_t TSNI_FRAME_SIZE = 6140;  // ETI-NI frame size
 
     // UDP extraction (IPv4)
     std::unique_ptr<UdpExtractor> udp_extractor;
@@ -530,7 +480,10 @@ int dvbdab_streamer_get_stats(dvbdab_streamer_t *streamer, dvbdab_stats_t *stats
             st.eti_bad_data = streamer->manager->getEtiBadData();
             st.edi_partial_frames = streamer->manager->getPartialFrames(streamer->stream_key);
         }
-        st.etina_resyncs = streamer->etina_resyncs;
+        if (streamer->eti_input) {
+            st.etina_resyncs = streamer->eti_input->resyncs();
+            st.ts_packets_missing = streamer->eti_input->packetsMissing();
+        }
         if (streamer->processor) {
             st.eti_frames = streamer->processor->getEtiFrameCount();
             st.eti_frames_lost = streamer->processor->getEtiFramesLost();
@@ -614,8 +567,15 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
 
         switch (config->format) {
         case DVBDAB_FORMAT_ETI_NA:
-            // ETI-NA: TS -> etina_pipeline -> ETI-NI -> EnsembleManager -> audio
-            // Uses same EnsembleManager path as IPv4 for FIC parsing and callbacks
+        case DVBDAB_FORMAT_TSNI:
+            // TS -> EtiInput -> ETI-NI -> EnsembleManager -> audio. From the
+            // EnsembleManager on, the frames go the same way as those from IPv4.
+            s->eti_input = std::make_unique<EtiInput>(
+                config->format == DVBDAB_FORMAT_ETI_NA ? EtiInput::Format::ETI_NA : EtiInput::Format::TS_NI,
+                [s](const uint8_t* eti_ni, size_t len) {
+                    s->manager->processEtiFrame(s->config.pid, eti_ni, len);
+                });
+            s->eti_input->setPadding(config->eti_padding);
             wire_manager(s, StreamKey{static_cast<uint32_t>(config->pid), 0});
             break;
 
@@ -633,13 +593,6 @@ dvbdab_streamer_t *dvbdab_streamer_create(const dvbdab_streamer_config_t *config
                 });
 
             wire_manager(s, StreamKey{config->filter_ip, config->filter_port});
-            break;
-
-        case DVBDAB_FORMAT_TSNI:
-            // TSNI: TS -> parse sections with incrementing table_id -> ETI-NI -> EnsembleManager -> audio
-            // Similar to ETI-NA but with different encapsulation (PUSI + pointer + sequence byte)
-            s->tsni_frame_buffer.reserve(s->TSNI_FRAME_SIZE + 188);
-            wire_manager(s, StreamKey{static_cast<uint32_t>(config->pid), 0});
             break;
 
         default:
@@ -728,36 +681,13 @@ int dvbdab_streamer_feed(dvbdab_streamer_t *streamer, const uint8_t *data, size_
     /* no exception (bad_alloc, length_error) may cross into C */
     try {
     switch (streamer->config.format) {
-    case DVBDAB_FORMAT_ETI_NA: {
+    case DVBDAB_FORMAT_ETI_NA:
+    case DVBDAB_FORMAT_TSNI: {
+        if (!streamer->eti_input || !streamer->manager) return -1;
         streamer->ts_buffer.insert(streamer->ts_buffer.end(), data, data + len);
-
-        size_t consumed = process_ts_payloads(streamer->ts_buffer, streamer->config.pid,
-            [streamer](const uint8_t* payload, size_t payload_len, bool /*pusi*/) {
-                // Feed to modular pipeline, get ETI frames via callback
-                etina_feed_payload(streamer->etina_pipeline, payload, payload_len,
-                    [streamer](const uint8_t* eti_ni, size_t len) {
-                        if (!streamer->manager) return;
-                        streamer->etina_detected = true;
-                        // Frames with a wrong header one after the other:
-                        // the E1 frames are out of step (a TS packet was
-                        // lost, 172 bytes of them). Search the sync anew.
-                        int r = streamer->manager->processEtiFrame(streamer->config.pid, eti_ni, len);
-                        if (r == 1) {
-                            if (++streamer->etina_bad_frames >= 8) streamer->etina_resync = true;
-                        } else {
-                            streamer->etina_bad_frames = 0;
-                        }
-                    });
-            });
-
+        size_t consumed = process_ts_packets(streamer->ts_buffer, streamer->config.pid,
+                                             [streamer](const uint8_t* ts) { streamer->eti_input->feed(ts); });
         ts_buffer_consume(streamer->ts_buffer, consumed);
-        if (streamer->etina_resync) {
-            LOG_DEBUG(STREAM, "ETI-NA: frames out of step, the sync is searched anew");
-            streamer->etina_pipeline = EtinaPipelineState{};
-            streamer->etina_bad_frames = 0;
-            streamer->etina_resync = false;
-            streamer->etina_resyncs++;
-        }
         break;
     }
 
@@ -765,60 +695,6 @@ int dvbdab_streamer_feed(dvbdab_streamer_t *streamer, const uint8_t *data, size_
         if (!streamer->udp_extractor) return -1;
         streamer->udp_extractor->process(data, len);
         break;
-
-    case DVBDAB_FORMAT_TSNI: {
-        // TSNI: TS NI V.11 format - ETI-NI frames with incrementing sequence byte (0x69-0x9A)
-        if (!streamer->manager) return -1;
-
-        streamer->ts_buffer.insert(streamer->ts_buffer.end(), data, data + len);
-
-        size_t consumed = process_ts_payloads(streamer->ts_buffer, streamer->config.pid,
-            [streamer](const uint8_t* payload, size_t payload_len, bool pusi) {
-                if (pusi && payload_len > 1) {
-                    // Frame boundary - output previous frame if we have data
-                    if (streamer->tsni_frame_buffer.size() >= 4) {
-                        uint8_t seq_byte = streamer->tsni_frame_buffer[0];
-                        std::vector<uint8_t> frame;
-                        frame.reserve(streamer->TSNI_FRAME_SIZE);
-
-                        // ETI-NI sync: ff 07 3a b6 (even) or ff f8 c5 49 (odd)
-                        if (seq_byte % 2 == 0) {
-                            frame.insert(frame.end(), {0xff, 0x07, 0x3a, 0xb6});
-                        } else {
-                            frame.insert(frame.end(), {0xff, 0xf8, 0xc5, 0x49});
-                        }
-                        frame.insert(frame.end(), streamer->tsni_frame_buffer.begin(),
-                                     streamer->tsni_frame_buffer.end());
-
-                        if (frame.size() < streamer->TSNI_FRAME_SIZE) {
-                            frame.resize(streamer->TSNI_FRAME_SIZE, 0x55);
-                        }
-
-                        streamer->tsni_detected = true;
-                        streamer->manager->processEtiFrame(streamer->config.pid, frame.data(), frame.size());
-                    }
-
-                    // Start new frame - skip pointer_field (byte 0)
-                    streamer->tsni_frame_buffer.clear();
-                    streamer->tsni_frame_buffer.insert(streamer->tsni_frame_buffer.end(),
-                                                       payload + 1, payload + payload_len);
-                } else if (!streamer->tsni_frame_buffer.empty()) {
-                    // Continuation - append payload to frame buffer; a frame is
-                    // TSNI_FRAME_SIZE bytes, a stream that never starts a new
-                    // one (no PUSI) must not grow it without bound
-                    if (streamer->tsni_frame_buffer.size() + payload_len >
-                        2 * streamer->TSNI_FRAME_SIZE) {
-                        streamer->tsni_frame_buffer.clear();
-                        return;
-                    }
-                    streamer->tsni_frame_buffer.insert(streamer->tsni_frame_buffer.end(),
-                                                       payload, payload + payload_len);
-                }
-            });
-
-        ts_buffer_consume(streamer->ts_buffer, consumed);
-        break;
-    }
     }
 
     return 0;
@@ -826,7 +702,6 @@ int dvbdab_streamer_feed(dvbdab_streamer_t *streamer, const uint8_t *data, size_
         /* what was being worked on is dropped: kept, it would be fed again
          * with the next call and grow with every call that fails */
         streamer->ts_buffer.clear();
-        streamer->tsni_frame_buffer.clear();
         return -1;
     }
 }

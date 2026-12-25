@@ -31,8 +31,11 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     that match even if its Viterbi decoder has left wrong bytes. An ETI frame
     from ETI-NA or TS NI whose header CRC matches but whose data CRC does not
     goes to the DAB+ subchannels as well; for the others it is lost.
-    A TS NI frame with a lost TS packet comes out shortened: the subchannels
-    before the gap are whole and taken, the ones after it fail their AU CRC.
+  - Lost TS packets of ETI-NA and TS NI (2.14 on): the continuity counter
+    tells how many packets are missing, and zeros take their place. A lost
+    packet therefore only damages the frame it was part of, and everything
+    behind it stays where it belongs. After a longer outage the frames are
+    found again without any help from outside.
   - EDI without PFT FEC: of an AF packet with lost PF fragments the
     subchannels whose bytes came are still taken (the TAG items of the last
     complete AF packet locate them); the others are marked
@@ -321,9 +324,12 @@ static void ts_out(void *opaque, const uint8_t *data, size_t len)
     dvbdab_streamer_destroy(streamer);
 ```
 
-For ETI-NA and TS NI the streamer is fed TS packets instead, and `pid` (for
-ETI-NA also `eti_padding`, `eti_bit_offset`, `eti_inverted`, which the
-scanner finds) takes the place of the address.
+For ETI-NA and TS NI the streamer is fed TS packets instead, and `pid` takes
+the place of the address. The streamer finds out by itself how the frames of
+an ETI-NA stream are packed; with the `eti_padding` that the scanner has
+found it starts a little sooner. Feed it every packet of the PID as it was
+received, including those with the transport error indicator, because it
+counts them.
 
 An ensemble that changes while the stream runs is followed: services that
 come are added (and started, after `dvbdab_streamer_start_all()`), services
@@ -387,8 +393,9 @@ per process, not per handle.
 ### Statistics
 
 `dvbdab_streamer_get_stats()` counts what came in and went out: ETI frames,
-frames missing by their counter, ETI-NA and TS NI frames with a bad CRC, EDI
-frames put together from incomplete packets, TS packets.
+frames missing by their counter, ETI-NA and TS NI frames with a bad CRC, TS
+packets missing by their continuity counter (2.14 on), EDI frames put together
+from incomplete packets, TS packets that went out.
 `dvbdab_streamer_get_service_stats()` has the same for one service: frames,
 audio units (DAB+ AUs, MP2 frames), the ones lost or dropped by their CRC,
 what the transcoder could not decode, dynamic labels, what the Reed-Solomon
@@ -430,6 +437,7 @@ asked at compile time:
 | `DVBDAB_HAVE_RS` | 2.12.0 | the RS code of the DAB+ superframes; `rs_corrected`, `rs_failed`, `headers_repaired` of the service statistics |
 | `DVBDAB_HAVE_TRAFFIC` | 2.12.0 | TP and TA in the RDS of the services; the programme guide in the X-PAD |
 | `DVBDAB_HAVE_PTY` | 2.13.0 | the programme type in the RDS of the services |
+| `DVBDAB_HAVE_TS_LOSS` | 2.14.0 | lost TS packets of ETI-NA and TS NI; `ts_packets_missing` of the statistics |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 
@@ -537,8 +545,7 @@ IPv4 (the caller's, from
 MPE or GSE) ─────────────────► UdpExtractor ──► EnsembleManager ──┐
                                                      │           │
                                                      ▼           │
-ETI-NA ──► etina_pipeline ───────────────────────────┤           │
-TSNI   ──► tsni frame assembly ──────────────────────┘           │
+ETI-NA, TS NI ───────────────► EtiInput ─────────────┘           │
                                                                  ▼
                                                      DabStreamProcessor
                                                      (audio decode + TS mux)
