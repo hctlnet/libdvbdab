@@ -358,6 +358,14 @@ void PadDecoder::dlPlus(const uint8_t* dg, size_t field_len) {
         t.item_running = (f[0] & 0x04) != 0;
         if (t.content_type != DLPlusContentType::DUMMY) tags.push_back(t);
     }
+    // no tag at all: the programme withdraws them while the label stays. An
+    // empty tag says so, and carries the item bits
+    if (tags.empty()) {
+        DLPlusTag none{DLPlusContentType::DUMMY, 0, 0};
+        none.item_toggle = (f[0] & 0x08) != 0;
+        none.item_running = (f[0] & 0x04) != 0;
+        tags.push_back(none);
+    }
     bool same = link == tags_link_ && tags.size() == tags_.size() &&
                 std::equal(tags.begin(), tags.end(), tags_.begin(), [](const DLPlusTag& a, const DLPlusTag& b) {
                     return a.content_type == b.content_type && a.start_marker == b.start_marker &&

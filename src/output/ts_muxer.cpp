@@ -172,7 +172,11 @@ void TsMuxer::setRadioTextPlus(uint16_t sid, const std::string& text, const std:
     rt.tags = tags;
     rt.item_toggle = item_toggle;
     rt.item_running = item_running;
-    std::vector<uint8_t> frame = uecpRtPlusFrame(rtPlusTags(rt.parts[rt.part], tags), item_toggle, item_running);
+    std::vector<RtPlusTag> own = rtPlusTags(rt.parts[rt.part], tags);
+    // The tags were withdrawn while the text stays. Receivers would show the
+    // ones they have until the next text; an empty tag tells them to stop
+    if (own.empty() && !rt.plus_frame.empty()) own.push_back({});
+    std::vector<uint8_t> frame = uecpRtPlusFrame(own, item_toggle, item_running);
     // the label again, and the tags as they are behind it
     std::vector<uint8_t> dab = uecpDabLabelFrame(text);
     std::vector<uint8_t> command = uecpDlPlusFrame(tags, item_toggle, item_running);

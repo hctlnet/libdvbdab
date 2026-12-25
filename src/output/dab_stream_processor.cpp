@@ -324,8 +324,10 @@ void DabStreamProcessor::onDLPlus(uint8_t subchannel_id, const std::string& text
     if (it == subchannels_.end()) return;
     const uint16_t sid = it->second.sids.front();
     std::ostringstream o;
-    for (const auto& t : tags)
-        o << " " << dlPlusContentTypeToString(t.content_type) << "=\"" << t.extract(text) << "\"";
+    for (const auto& t : tags) {
+        if (t.content_type == DLPlusContentType::DUMMY) o << " no tags";
+        else o << " " << dlPlusContentTypeToString(t.content_type) << "=\"" << t.extract(text) << "\"";
+    }
     if (o.str() != it->second.last_dlplus) {
         it->second.last_dlplus = o.str();
         LOG_DEBUG(DABPLUS, "DL Plus of service 0x" << std::hex << sid << std::dec << ":" << o.str());

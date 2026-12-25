@@ -327,6 +327,15 @@ int main() {
         const std::string flags = toggles(0);
         check(flags.size() >= 3 && flags[0] == '1' && flags.find('1', 1) == std::string::npos,
               "the A/B flag is changed when a text goes out first, not when it is sent again");
+        // the tags are withdrawn, the text stays: a group without tags says so, and a DL Plus command
+        mark = ts.size();
+        mux.setRadioTextPlus(0x1000, "Artist - Title", {{0, 0, 0}}, false, false);
+        run(90000 + 1400 * 2160);
+        const Bytes empty_group = {0x46, 0x08, 0x4B, 0xD7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        const Bytes empty_command = {0x48, 0x05, 0x02, 0x00, 0x00, 0x00, 0x00};
+        check(count(mark) >= 1 && at(empty_group, mark) < ts.size() && at(empty_command, mark) < ts.size() &&
+                  at(command, mark) == ts.size(),
+              "tags withdrawn while the text stays: an RT+ group and a DL Plus command without tags");
         mark = ts.size();
         mux.setRadioText(0x1000, "Something else");
         run(90000 + 1600 * 2160);
