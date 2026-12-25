@@ -3,9 +3,9 @@
 
 All of them are synthetic (no broadcast content): an ensemble with one DAB+
 service as EDI, ETI frames with a DAB+, a DAB and a data subchannel, dynamic
-label segments as PAD, packet mode packets, and the ensemble again in a
-transport stream, as ETI(NA) and as ETI(NI). Run it again after a change; the
-files are in the repository.
+label segments as PAD, the files of a programme guide alone and in packets, and
+the ensemble again in a transport stream, as ETI(NA) and as ETI(NI). Run it
+again after a change; the files are in the repository.
 """
 import os
 import struct
@@ -164,14 +164,14 @@ def eti_seeds():
     mp2 = bytearray([0x11]) * 384
     mp2[0:4] = bytes([0xFF, 0xF5, 0x84, 0x00])
     mp2[382:384] = b"\0\0"
-    data = packets_of(5, data_group(4, 0, True, 0x0101, b"\x02\x08" + b"EHB data"))
-    data = (data + bytes(48))[:48]
+    # (the guide in the data subchannel is for service 0x1001, which is the second one here too)
+    data = carousel(5, guide_files()[:1]).ljust(20 * 48, b"\0")
     frames = bytearray()
     for s in range(4):
         sf = superframe(0x50 + s)
         for f in range(5):
             n = s * 5 + f
-            subs = [sf[f * 72:(f + 1) * 72], mp2[(n % 2) * 192:(n % 2) * 192 + 192], data]
+            subs = [sf[f * 72:(f + 1) * 72], mp2[(n % 2) * 192:(n % 2) * 192 + 192], data[n * 48:(n + 1) * 48]]
             fr = bytearray(352)
             fr[5] = len(subs)
             for i, sub in enumerate(subs):
@@ -217,30 +217,92 @@ def pad_seeds():
     write("pad", "labels.seed", out)
 
 
-# ---- packet mode / MOT, and an EHB file ----
+# ---- MOT files (EN 301 234) and the programme guide (TS 102 371) ----
+
+def mot_parameter(ident, value):
+    return bytes([0xC0 | ident, len(value)]) + value
+
+
+def mot_header(content_type, subtype, name, body, parameters=b""):
+    parameters += mot_parameter(0x0C, b"\xF0" + name)
+    core = len(body) << 28 | (7 + len(parameters)) << 15 | content_type << 9 | subtype
+    return core.to_bytes(7, "big") + parameters
+
+
+def mot_directory(files):
+    entries = b"".join(struct.pack(">H", tid) + header for tid, header, body in files)
+    return struct.pack(">IH", 13 + len(entries), len(files)) + bytes(7) + entries
+
+
+def carousel(addr, files):
+    """The packets of a round: the directory, then the files."""
+    out = bytearray()
+    for group, tid, data in [(6, 1, mot_directory(files))] + [(4, tid, body) for tid, header, body in files]:
+        parts = [data[i:i + 200] for i in range(0, len(data), 200)]
+        for i, part in enumerate(parts):
+            out += packets_of(addr, data_group(group, i, i == len(parts) - 1, tid, part))
+    return out
+
+
+def element(tag, *contents):
+    contents = b"".join(contents)
+    length = bytes([len(contents)]) if len(contents) < 0xFE else b"\xFE" + struct.pack(">H", len(contents))
+    return bytes([tag]) + length + contents
+
+
+def cdata(tag, text):
+    return element(tag, element(0x01, text))
+
+
+def service_id(sid):
+    return bytes([0x40, 0xE0, 0x12, 0x34]) + struct.pack(">H", sid)
+
+
+def time_point(hour, minute=0):
+    # 2025-12-25 UTC: the date (MJD), and hours and minutes in the short form
+    return struct.pack(">I", 61034 << 14 | hour << 6 | minute)
+
+
+def programme(short_id, names, *locations):
+    return element(0x1C, element(0x81, short_id.to_bytes(3, "big")), names, *[element(0x19, x) for x in locations])
+
+
+def on_air(hour, minutes):
+    return element(0x2C, element(0x80, time_point(hour)), element(0x81, struct.pack(">H", minutes * 60)))
+
+
+def guide_files():
+    """A programme information file, a service information file and an image, each with its header."""
+    scope = element(0x24, element(0x80, time_point(18)), element(0x81, time_point(23)),
+                    element(0x25, element(0x80, service_id(0x1001))), element(0x25, element(0x80, service_id(0x1002))))
+    schedule = element(
+        0x21, scope,
+        programme(1, cdata(0x11, b"\x02 at 6") + cdata(0x12, b"\x02 at six o'clock"), on_air(18, 30) + on_air(21, 30)),
+        programme(2, cdata(0x11, b"Concert") + element(0x13, cdata(0x1A, b"Short") + cdata(0x1B, b"A long one")), on_air(19, 90)),
+        programme(3, cdata(0x11, b"Regional"), on_air(22, 30) + element(0x2D, element(0x80, service_id(0x1002)))))
+    guide = element(0x02, element(0x04, b"\x02\x04News"), element(0x06, b"en"), schedule)
+    scope_parameters = mot_parameter(0x25, time_point(18)) + mot_parameter(0x26, time_point(23)) + \
+        mot_parameter(0x27, service_id(0x1001) + service_id(0x1002))
+
+    logo = element(0x2B, element(0x82, b"logo.png"), element(0x83, b"\x02"), element(0x84, b"\x00\x80"), element(0x85, b"\x00\x80"))
+    service = element(0x28, element(0x29, element(0x80, service_id(0x1001))), cdata(0x10, b"RADIO"), element(0x13, logo))
+    information = element(0x03, element(0x06, b"en"), element(0x26, element(0x80, b"\xE0\x12\x34"), service))
+    png = b"\x89PNG\r\n\x1a\n" + bytes([0, 0, 0, 13]) + b"IHDR" + bytes([0, 0, 0, 32, 0, 0, 0, 32, 8, 2, 0, 0, 0])
+    return [(2, mot_header(7, 1, b"guide", guide, scope_parameters), guide),
+            (3, mot_header(7, 0, b"services", information), information),
+            (4, mot_header(2, 3, b"logo.png", png), png)]
+
 
 def mot_seeds():
-    stream = bytearray()
-    for seg in range(3):
-        stream += packets_of(7, data_group(4, seg, seg == 2, 0x0202, bytes([0, 30]) + bytes([0x41 + seg]) * 30))
-    stream += packets_of(7, data_group(3, 0, True, 0x0202, bytes([0, 12]) + bytes(7) + b"\xCC\x09\x00test.EHB"))
-    write("mot_epg", "packets.seed", bytes([0]) + stream)
-    # TLV as TS 102 371: an EPG element with a token table and a string
-    ehb = bytes([0x02, 0x10, 0x04, 0x06, 0x01, 0x04]) + b"News" + bytes([0x1C, 0x06, 0x01]) + b" at 9"
-    write("mot_epg", "ehb.seed", bytes([1]) + ehb)
-    # the service information of a guide: an ensemble with a service, its
-    # bearer and a logo; and the first bytes of a PNG and of a JPEG
-    def el(tag, content):
-        return bytes([tag, len(content)]) + content
-    mm = el(0x82, b"1234-logo.png") + el(0x83, bytes([2])) + el(0x84, bytes([0, 128])) + el(0x85, bytes([0, 128]))
-    svc = el(0x29, el(0x80, bytes([0x40, 0xE0, 0x10, 0x01, 0x12, 0x34]))) + el(0x10, el(0x01, b"RADIO")) + \
-        el(0x13, el(0x2B, mm))
-    si = el(0x03, el(0x06, b"de") + el(0x26, el(0x80, bytes([0xE0, 0x10, 0x01])) + el(0x28, svc)))
-    write("mot_epg", "si.seed", bytes([1]) + si)
-    png = b"\x89PNG\r\n\x1a\n" + bytes([0, 0, 0, 13]) + b"IHDR" + bytes([0, 0, 0, 32, 0, 0, 0, 32, 8, 2, 0, 0, 0])
-    write("mot_epg", "png.seed", bytes([1]) + png)
+    files = guide_files()
+    for name, (tid, header, body) in zip(("guide", "services", "png"), files):
+        write("mot_epg", name + ".seed", bytes([1]) + header + body)
     jpg = bytes([0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC0, 0, 11, 8, 0, 128, 0, 128, 1, 1, 0x11, 0])
-    write("mot_epg", "jpeg.seed", bytes([1]) + jpg)
+    write("mot_epg", "jpeg.seed", bytes([1]) + mot_header(2, 1, b"logo.jpg", jpg) + jpg)
+    # frames of 96 bytes; at the end a file of another service that comes without a directory
+    header = mot_header(2, 1, b"slide.jpg", jpg)
+    write("mot_epg", "carousel.seed", bytes([3 << 1]) + carousel(7, files) +
+          packets_of(8, data_group(3, 0, True, 9, header)) + packets_of(8, data_group(4, 0, True, 9, jpg)))
 
 
 # ---- TS for the ETI-NA and TS NI inputs and the scanner ----

@@ -6,10 +6,10 @@ the entry points and let the sanitizers judge.
 
 | Harness | Input | Reaches |
 |---|---|---|
-| `fuzz_edi_stream` | records `[length, 2 bytes][UDP payload]` | a streamer of the C API (IPv4 input): PF/AF packets, TAG items, ETI frames, FIC, and with a ready ensemble the decoders, PAD, packet mode, MOT, EHB, TS muxer |
+| `fuzz_edi_stream` | records `[length, 2 bytes][UDP payload]` | a streamer of the C API (IPv4 input): PF/AF packets, TAG items, ETI frames, FIC, and with a ready ensemble the decoders, PAD, packet mode, MOT, the programme guide, TS muxer |
 | `fuzz_eti_frames` | ETI frames (sync word and counter set by the harness) | FIC parser; stream processor with a DAB+, a DAB and a data subchannel |
 | `fuzz_pad` | frames `[room, 1 byte][X-PAD][F-PAD]` | PAD decoder, character sets, RadioText, UECP frame |
-| `fuzz_mot_epg` | a data subchannel, or an EHB file (first byte) | packet mode and MOT decoder, EHB parser |
+| `fuzz_mot_epg` | a data subchannel, or a file with its MOT header (first byte) | packets and MOT files, the programme guide and its way into the EIT, service information, logos |
 | `fuzz_ts_inputs` | TS packets (first byte: ETI-NA, TS NI, scanner; second byte: options) | the inputs that take a transport stream: how ETI-NA lies in its packets, its multiframes, the frames of TS NI, and what the scanner makes of a PID |
 
 Each harness is an `LLVMFuzzerTestOneInput()`. The seeds in `seeds/` are
