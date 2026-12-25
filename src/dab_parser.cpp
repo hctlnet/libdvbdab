@@ -554,7 +554,16 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
 
                 for (int i = 0; i < num_components && pos + 2 <= len; i++) {
                     int tmid = (data[pos] >> 6) & 0x03;
-                    if (tmid == 0) {
+                    // The CA flag: access control applies to the whole of the
+                    // component. "Every DAB receiver shall check" it, and one
+                    // without access control does not try to decode the
+                    // component (clause 6.3.1). A service with such audio is of
+                    // no use here.
+                    const bool scrambled = data[pos + 1] & 0x01;
+                    if (tmid == 0 && scrambled) {
+                        LOG_DEBUG(FIC, "FIG 0/2: SID=0x" << std::hex << sid << std::dec
+                                 << " has audio under access control");
+                    } else if (tmid == 0) {
                         int ascty = data[pos] & 0x3F;
                         int subchid = (data[pos + 1] >> 2) & 0x3F;
                         int primary = (data[pos + 1] >> 1) & 0x01;

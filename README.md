@@ -102,6 +102,8 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     (`dvbdab_streamer_get_time()` for the time) and in the TS
   - What the ensemble no longer says about a service is dropped after twelve
     seconds; it is repeated about once a second (2.14 on)
+  - A service whose audio is under access control (the CA flag of FIG 0/2) is
+    not listed, since the library cannot decode it (2.14 on)
 
 - **MPEG-TS Output**
   - Custom TS muxer (no FFmpeg dependency)

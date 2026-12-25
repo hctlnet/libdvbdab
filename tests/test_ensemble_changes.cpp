@@ -485,12 +485,40 @@ static void test_said_no_more() {
           "a service does not inherit the language of the one that had its subchannel before");
 }
 
+// Audio under access control is not for a receiver without it
+static void test_access_control() {
+    Bytes scrambled = service(0x1002, 2, true);
+    scrambled.back() |= 0x01;   // CA flag of the component
+    {
+        DABParser p;
+        Fic fic;
+        fic.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3)}))});
+        fic.config2 = fig0(2, cat({service(0x1001, 1, true), scrambled}));
+        fic.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two")};
+        int n = 0;
+        feed(p, fic, 60, n);
+        check(p.is_complete() && find(p.get_ensemble(), 0x1001) && !find(p.get_ensemble(), 0x1002),
+              "a service with audio under access control is not listed, and nobody waits for it");
+    }
+    {
+        Tuned t;
+        t.fic.config2 = fig0(2, cat({service(0x1001, 1, true), scrambled}));
+        t.run(600);
+        check(t.p.get_ensemble().services.size() == 1 && find(t.p.get_ensemble(), 0x1001),
+              "one that changes to access control goes");
+        t.fic.config2 = fig0(2, cat({service(0x1001, 1, true), service(0x1002, 2, true)}));
+        t.run(20);
+        check(t.p.get_ensemble().services.size() == 2 && t.get(0x1002).label == "Two", "and is back when it is free again");
+    }
+}
+
 int main() {
     set_log_callback([](LogLevel, const char*, const char*) {});
 
     test_foreign_and_labels();
     test_short_time();
     test_said_no_more();
+    test_access_control();
 
     check(dvbdab_version() == (DVBDAB_VERSION_MAJOR << 16 | DVBDAB_VERSION_MINOR << 8 | DVBDAB_VERSION_PATCH) &&
               std::string(dvbdab_version_string()) == std::to_string(DVBDAB_VERSION_MAJOR) + "." +
