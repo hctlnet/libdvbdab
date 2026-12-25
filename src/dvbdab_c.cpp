@@ -337,6 +337,7 @@ static void setup_processor_from_ensemble(dvbdab_streamer* s, const DABEnsemble&
     // Use config EID if provided, otherwise use discovered EID
     uint16_t eid = (s->config.eid != 0) ? s->config.eid : ensemble.eid;
     s->processor->setEnsemble(eid, ensemble.label, ensemble.label);
+    s->processor->setEnsembleId(ensemble.has_country ? ensemble.ecc : 0, ensemble.eid);
 
     add_missing_services(s, ensemble);
 
@@ -379,6 +380,7 @@ static void sync_processor_services(dvbdab_streamer* s, const DABEnsemble& ensem
 
     uint16_t eid = (s->config.eid != 0) ? s->config.eid : ensemble.eid;
     s->processor->setEnsemble(eid, ensemble.label, ensemble.label);
+    s->processor->setEnsembleId(ensemble.has_country ? ensemble.ecc : 0, ensemble.eid);
     for (const auto& svc : ensemble.services) {
         s->processor->updateServiceLabel(static_cast<uint16_t>(svc.sid), svc.label);
         s->processor->updateServiceInfo(static_cast<uint16_t>(svc.sid), dabLanguageIso639(svc.language),

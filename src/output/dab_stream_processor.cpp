@@ -41,26 +41,20 @@ void DabStreamProcessor::onScheduleParsed(const ServiceSchedule& schedule) {
         external_schedule_callback_(schedule);
     }
 
-    EpgSchedule epg_schedule = convertSchedule(schedule);
-
-    if (muxer_configured_) {
-        muxer_.updateSchedule(schedule.service_id, epg_schedule);
-    } else {
-        // Buffer for later - merge events if we already have data for this service
-        auto& existing = early_schedules_[schedule.service_id];
-        if (existing.programmes.empty()) {
-            existing = epg_schedule;
-        } else {
-            // Append new events
-            for (const auto& prog : epg_schedule.programmes) {
-                existing.programmes.push_back(prog);
-            }
-        }
-    }
+    muxer_.updateSchedule(schedule.service_id, convertSchedule(schedule));
 }
 
 void DabStreamProcessor::setEnsemble(uint16_t eid, const std::string& name, const std::string& provider) {
     muxer_.setEnsemble(eid, name, provider);
+}
+
+void DabStreamProcessor::setEnsembleId(uint8_t ecc, uint16_t eid) {
+    if (ecc == ecc_ && eid == eid_) return;
+    ecc_ = ecc;
+    eid_ = eid;
+    ehb_parser_.setEnsemble(ecc, eid);
+    files_read_.clear();   // (which services of this ensemble they are about may have changed)
+    logos_.setEnsemble(ecc, eid);
 }
 
 void DabStreamProcessor::setAacOutput(int mode) {
@@ -165,7 +159,8 @@ void DabStreamProcessor::addService(const TsService& service) {
     services_.push_back(svc);
     muxer_.addService(svc);
     updateRds();
-    logos_.serviceAdded(svc.sid);
+    logos_.serviceAdded();
+    files_read_.clear();   // (what they say about this service was left out so far)
 }
 
 void DabStreamProcessor::removeService(uint16_t sid) {
@@ -235,8 +230,6 @@ void DabStreamProcessor::startService(uint8_t subchannel_id) {
     if (svc.dabplus && !sub.dabplus) startDabPlus(subchannel_id, sub, svc);
     else if (!svc.dabplus && !sub.mp2) startMp2(subchannel_id, sub, svc);
     attachXpadSpi(subchannel_id);
-
-    muxer_configured_ = true;
 }
 
 void DabStreamProcessor::startDabPlus(uint8_t subchannel_id, Subchannel& sub, const TsService& svc) {
@@ -488,17 +481,6 @@ void DabStreamProcessor::startAllServices() {
     for (const auto& svc : services_) {
         startService(svc.subchannel_id);   // (once for services that share it)
     }
-    // Flush any early schedules now that muxer is configured
-    flushEarlySchedules();
-}
-
-void DabStreamProcessor::flushEarlySchedules() {
-    if (!early_schedules_.empty() && muxer_configured_) {
-        for (const auto& [sid, schedule] : early_schedules_) {
-            muxer_.updateSchedule(sid, schedule);
-        }
-        early_schedules_.clear();
-    }
 }
 
 void DabStreamProcessor::updateServiceLabel(uint16_t sid, const std::string& name) {
@@ -515,9 +497,8 @@ void DabStreamProcessor::updateServiceInfo(uint16_t sid, const std::string& lang
     muxer_.updateServiceInfo(sid, language, content);
 }
 
-// A complete object of the MOT carousel of a data service: the files of
-// the programme guide (SPI) - schedules (.EHB), its service information and
-// the images that names
+// A complete object of a MOT carousel: a file of the programme guide, or an
+// image, which may be the logo of a service
 void DabStreamProcessor::onMotObject(uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
                                      size_t file_len) {
     onMotObject(0, tid, hdr, file_data, file_len);
@@ -525,30 +506,38 @@ void DabStreamProcessor::onMotObject(uint16_t tid, const MOTHeaderInfo& hdr, con
 
 void DabStreamProcessor::onMotObject(uint32_t source, uint16_t tid, const MOTHeaderInfo& hdr,
                                      const uint8_t* file_data, size_t file_len) {
-    uint64_t key = static_cast<uint64_t>(source) << 16 | tid;
+    const uint32_t carousel = source << 10 | hdr.packet_address;
+    const uint64_t key = static_cast<uint64_t>(carousel) << 16 | tid;
     // every object once (by its carousel and transport id), to see what a data service carries
     if (mot_objects_seen_.size() < 4096 && mot_objects_seen_.insert(key).second) {
-        LOG_DEBUG(MOT, "object 0x" << std::hex << tid << " of carousel 0x" << source << std::dec << ": \""
+        LOG_DEBUG(MOT, "object 0x" << std::hex << tid << " of carousel 0x" << carousel << std::dec << ": \""
                   << hdr.content_name
                   << "\", content type " << static_cast<int>(hdr.content_type) << "/"
-                  << static_cast<int>(hdr.content_subtype) << ", " << file_len << " bytes"
-                  << (file_len >= 2 && file_data[0] == 0x1F && file_data[1] == 0x8B ? " (gzip)" : ""));
+                  << static_cast<int>(hdr.content_subtype) << ", " << file_len << " bytes");
     }
-    // of the programme guide (SPI): its service information
-    // (content type 7/0) and the images it names (type 2)
-    if (hdr.content_type == 7 && hdr.content_subtype == 0) logos_.serviceInformation(source, file_data, file_len);
-    else if (hdr.content_type == 2) logos_.image(source, hdr.content_name, file_data, file_len);
-    if (hdr.content_name.find(".EHB") != std::string::npos) {
-        // again only when it is another file: a transport id
-        // comes again with new content (the counter wraps)
+
+    // The files of the programme guide (SPI, ETSI TS 102 371) have a content type
+    // of their own, with subtype 0 for service information and subtype 1 for
+    // programme information. Objects for the advanced profile only add details to
+    // those of the basic profile, and make no sense without them.
+    constexpr uint8_t IMAGE = 2, GUIDE = 7, BASIC_PROFILE = 1;
+    if (hdr.content_type == GUIDE && !hdr.isForProfile(BASIC_PROFILE)) return;
+    if (hdr.content_type == IMAGE) {
+        logos_.image(carousel, hdr.content_name, file_data, file_len);
+    } else if (hdr.content_type == GUIDE && hdr.content_subtype == 0) {
+        logos_.serviceInformation(carousel, hdr.content_name.empty() ? std::to_string(tid) : hdr.content_name,
+                                  file_data, file_len);
+    } else if (hdr.content_type == GUIDE ? hdr.content_subtype == 1 : hdr.content_name.find(".EHB") != std::string::npos) {
+        // The carousel repeats each file all the time. It is only read again if it has
+        // changed, because the same transport id may come with new contents.
         uint32_t h = 2166136261u;
         for (unsigned char ch : hdr.content_name) h = (h ^ ch) * 16777619u;
         for (size_t i = 0; i < file_len; i++) h = (h ^ file_data[i]) * 16777619u;
-        auto seen = processed_files_.find(key);
-        if (seen == processed_files_.end() || seen->second != h) {
-            processed_files_[key] = h;
-            ehb_parser_.parse(hdr.content_name, file_data, file_len);
-        }
+        if (files_read_.size() >= 4096) files_read_.clear();
+        const auto [seen, is_new] = files_read_.emplace(key, h);
+        if (!is_new && seen->second == h) return;
+        seen->second = h;
+        ehb_parser_.parse(hdr, file_data, file_len);
     }
 }
 

@@ -4,13 +4,17 @@
 // puts the two together. Synthetic data, no capture needed.
 
 #include "../src/output/dab_stream_processor.hpp"
+#include "../src/output/logo_store.hpp"
 #include "../src/parsers/spi_si_parser.hpp"
+#include "support/guide_files.hpp"
 #include <cstdint>
 #include <cstdio>
+#include <set>
 #include <string>
 #include <vector>
 
 using namespace dvbdab;
+using namespace dvbdab::test;
 
 static int failures = 0;
 
@@ -19,52 +23,8 @@ static void check(bool ok, const char* what) {
     if (!ok) failures++;
 }
 
-using Bytes = std::vector<uint8_t>;
-
-// an element or attribute: tag, length (1 byte, or 0xFE and 2), content
-static Bytes item(uint8_t tag, const Bytes& content) {
-    Bytes b{tag};
-    if (content.size() < 0xFE) {
-        b.push_back(static_cast<uint8_t>(content.size()));
-    } else {
-        b.push_back(0xFE);
-        b.push_back(static_cast<uint8_t>(content.size() >> 8));
-        b.push_back(static_cast<uint8_t>(content.size()));
-    }
-    b.insert(b.end(), content.begin(), content.end());
-    return b;
-}
-
-static Bytes cat(std::initializer_list<Bytes> parts) {
-    Bytes b;
-    for (const auto& p : parts) b.insert(b.end(), p.begin(), p.end());
-    return b;
-}
-
-static Bytes text(const std::string& s) { return Bytes(s.begin(), s.end()); }
-
-// a name element: CDATA (tag 0x01) with the text
-static Bytes name(uint8_t tag, const std::string& s) { return item(tag, item(0x01, text(s))); }
-
-static Bytes bearer(uint16_t eid, uint32_t sid, bool long_sid = false) {
-    Bytes id{static_cast<uint8_t>(long_sid ? 0x50 : 0x40), 0xE0, static_cast<uint8_t>(eid >> 8), static_cast<uint8_t>(eid)};
-    if (long_sid) {
-        id.push_back(static_cast<uint8_t>(sid >> 24));
-        id.push_back(static_cast<uint8_t>(sid >> 16));
-    }
-    id.push_back(static_cast<uint8_t>(sid >> 8));
-    id.push_back(static_cast<uint8_t>(sid));
-    return item(0x29, item(0x80, id));
-}
-
-// mediaDescription with one multimedia element
-static Bytes logo(const std::string& url, int type, int w, int h) {
-    Bytes mm = item(0x82, text(url));
-    if (type) mm = cat({mm, item(0x83, {static_cast<uint8_t>(type)})});
-    if (w) mm = cat({mm, item(0x84, {static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w)})});
-    if (h) mm = cat({mm, item(0x85, {static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h)})});
-    return item(0x13, item(0x2B, mm));
-}
+// The bearer of a service in an ensemble with the country code E0
+static Bytes bearer(uint16_t eid, uint32_t sid, bool long_sid = false) { return test::bearer(serviceId(0xE0, eid, sid, long_sid)); }
 
 static Bytes service_info(const Bytes& services) {
     Bytes ensemble = cat({item(0x80, {0xE0, 0x10, 0xEC}), name(0x10, "ENS"), name(0x11, "Ensemble"), services});
@@ -116,6 +76,133 @@ static void add(DabStreamProcessor& p, uint16_t sid, uint8_t subch) {
     s.subchannel_id = subch;
     s.bitrate = 64;
     p.addService(s);
+}
+
+// What the store keeps: images that are not logos do not crowd out those that are, and
+// there is a limit to everything
+static void testStore() {
+    struct Store {
+        std::set<uint16_t> services;
+        LogoStore store{[this](uint16_t sid) { return services.count(sid) != 0; }};
+        std::vector<std::pair<uint16_t, Bytes>> told;
+
+        Store() {
+            store.setEnsemble(0xE0, 0x10EC);
+            store.setCallback([this](const LogoStore::Logo& l) { told.push_back({l.sid, Bytes(l.data, l.data + l.len)}); });
+        }
+        void image(uint32_t carousel, const std::string& name_, const Bytes& data) { store.image(carousel, name_, data.data(), data.size()); }
+        void information(uint32_t carousel, const std::string& name_, const Bytes& data) { store.serviceInformation(carousel, name_, data.data(), data.size()); }
+        void add(uint16_t sid) {
+            services.insert(sid);
+            store.serviceAdded();
+        }
+    };
+    const auto large = [](size_t size, uint8_t fill) {
+        Bytes b = png(128, 128, fill);
+        b.resize(size, fill);
+        return b;
+    };
+    // An element for a service with these logos
+    const auto service = [](uint16_t sid, const std::vector<std::string>& images) {
+        Bytes b = bearer(0x10EC, sid);
+        for (const auto& i : images) append(b, logo(i, 2, 128, 128));
+        return item(0x28, b);
+    };
+    const uint16_t SID = 0xD391;
+
+    for (uint32_t other : {2, 1}) {
+        // Slides of another carousel (the X-PAD of a service), or more images in the same one
+        Store s;
+        s.image(1, "logo.png", png(128, 128, 0x11));
+        s.information(1, "si", service_info(service(SID, {"logo.png"})));
+        for (int i = 0; i < 2000; i++) s.image(other, "slide" + std::to_string(i), png(320, 240, static_cast<uint8_t>(i)));
+        s.add(SID);
+        check(s.told.size() == 1 && s.told[0].second == png(128, 128, 0x11),
+              other == 2 ? "a logo is still there after 2000 slides of another carousel" : "and after as many images beside it that are no logos");
+    }
+    {
+        // The image came first, and its carousel has as many others as it may
+        Store s;
+        s.add(SID);
+        s.image(1, "logo.png", png(128, 128, 0x11));
+        for (int i = 0; i < 600; i++) s.image(2, "slide" + std::to_string(i), png(320, 240));
+        s.information(1, "si", service_info(service(SID, {"logo.png"})));
+        check(s.told.size() == 1, "an image waits for the service information of its own carousel");
+    }
+    {
+        // Service information in several objects, for example one for each language
+        Store s;
+        s.add(SID);
+        s.add(0xD592);
+        s.image(1, "a.png", png(128, 128, 1));
+        s.image(1, "b.png", png(128, 128, 2));
+        s.image(1, "c.png", png(128, 128, 3));
+        for (int round = 0; round < 3; round++) {
+            s.information(1, "one", service_info(service(SID, {"a.png"})));
+            s.information(1, "two", service_info(service(0xD592, {"b.png"})));
+        }
+        check(s.told.size() == 2 && s.told[0].first == SID && s.told[1].first == 0xD592, "two service information objects in a carousel do not replace each other");
+        s.information(1, "one", service_info(service(SID, {"c.png"})));
+        s.image(1, "a.png", png(128, 128, 9));
+        check(s.told.size() == 3 && s.told[2].first == SID && s.told[2].second == png(128, 128, 3), "a new version of one does, with all it said");
+    }
+    {
+        // Services of other ensembles are in it as well
+        const auto elsewhere = [&](uint8_t ecc, uint16_t eid) {
+            return service_info(item(0x28, cat({test::bearer(serviceId(ecc, eid, SID)), logo("logo.png", 2, 128, 128)})));
+        };
+        Store s;
+        s.add(SID);
+        s.image(1, "logo.png", png(128, 128));
+        s.information(1, "abroad", elsewhere(0xE4, 0x4321));
+        const bool none = s.told.empty();
+        s.information(1, "neighbour", elsewhere(0xE0, 0x10FA));
+        check(none && s.told.size() == 1, "a service with the same id in another country does not give its logo to this one, one in another ensemble of the country does");
+    }
+    {
+        // A carousel holds 8 MB. A logo that no longer fits leaves the previous one in place.
+        std::vector<std::string> names;
+        for (int i = 0; i < 9; i++) names.push_back("image" + std::to_string(i));
+        Store s;
+        s.information(1, "si", service_info(service(SID, names)));
+        for (size_t i = 0; i < 7; i++) s.image(1, names[i], large(1024 * 1024, static_cast<uint8_t>(i)));
+        s.image(1, names[7], large(900 * 1024, 7));
+        s.image(1, names[8], large(1024, 8));
+        s.image(1, names[7], large(1024 * 1024, 0x77));   // (this would be 1 KB more than there is room for)
+        s.image(1, names[8], large(2048, 0x88));
+        s.image(1, "other", large(1024 * 1024 + 1, 0x99));
+        s.add(SID);
+        check(s.told.size() == 9 && s.told[7].second == large(900 * 1024, 7) && s.told[8].second == large(2048, 0x88),
+              "with a full carousel a logo stays as it is when the new one does not fit");
+    }
+    {
+        // All carousels together: 32 MB, and 64 of them
+        Store s;
+        for (uint32_t c = 0; c < 12; c++) {
+            s.information(c, "si", service_info(service(SID, {"a", "b", "c", "d"})));
+            for (const char* n : {"a", "b", "c", "d"}) s.image(c, n, large(1024 * 1024, static_cast<uint8_t>(c)));
+        }
+        s.add(SID);
+        check(s.told.size() == 32, "all carousels together hold 32 MB");
+        // Their ensemble is gone, and the carousels of another one come: the old ones make room
+        s.told.clear();
+        s.image(100, "logo.png", large(1024 * 1024, 0x55));
+        const bool full = s.told.empty();
+        for (int round = 0; round < 3000 && s.told.empty(); round++) {
+            s.information(100, "si", service_info(service(SID, {"logo.png"})));
+            s.image(100, "logo.png", large(1024 * 1024, 0x55));
+        }
+        check(full && s.told.size() == 1, "carousels that have been silent for a while make room");
+    }
+    {
+        Store s;
+        for (uint32_t c = 0; c < 100; c++) {
+            s.information(c, "si", service_info(service(SID, {"a"})));
+            s.image(c, "a", png(128, 128, static_cast<uint8_t>(c)));
+        }
+        s.add(SID);
+        check(s.told.size() == 64 && s.told[0].second == png(128, 128, 36), "of 100 carousels the last 64 are kept");
+    }
 }
 
 int main() {
@@ -282,6 +369,7 @@ int main() {
               "images of the same name in two carousels: each service has its own, once");
     }
 
+    testStore();
     printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

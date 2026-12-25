@@ -2,6 +2,7 @@
 // 371 - which services they are for, their times and texts. Synthetic data, no
 // capture needed.
 
+#include "../src/output/dab_stream_processor.hpp"
 #include "../src/parsers/ehb_parser.hpp"
 #include "support/guide_files.hpp"
 #include "support/mot_streams.hpp"
@@ -275,12 +276,65 @@ static void testDamaged() {
     check(!r.read(large(0x02, Bytes(1100 * 1024, 0))), "one of more than a megabyte is not read");
 }
 
+// ---------------------------------------------------------------------------
+// What the stream processor takes for a file of the guide
+// ---------------------------------------------------------------------------
+
+static void testObjects() {
+    struct Processor {
+        DabStreamProcessor p;
+        std::vector<ServiceSchedule> got;
+        Processor() {
+            p.setScheduleCallback([this](const ServiceSchedule& s) { got.push_back(s); });
+        }
+        // How many schedules the file gives
+        size_t object(uint16_t transport_id, int type, int subtype, const std::string& file_name, const Bytes& file, const Bytes& parameters = {}, uint32_t source = 1) {
+            const Bytes header = motHeader({transport_id, type, subtype, file_name, file, parameters});
+            MOTHeaderInfo info;
+            size_t size = 0;
+            parseMotHeader(header.data(), header.size(), info, size);
+            const size_t before = got.size();
+            p.onMotObject(source, transport_id, info, file.data(), file.size());
+            return got.size() - before;
+        }
+    };
+    const auto file = [](uint16_t sid, const std::string& title) {
+        return guideFile({schedule(scope(EVENING, EVENING + HOUR, {id(sid)}), {programme(1, title, EVENING, HOUR)})});
+    };
+    const Bytes news = file(0x1001, "News");
+    {
+        Processor s;
+        check(s.object(1, 7, 1, "4F2A", news) == 1 && s.object(2, 7, 1, "", news) == 1, "programme information is recognised by its type, whatever its name");
+        check(s.object(3, 7, 0, "w20251225d1001c0.EHB", news) == 0 && s.object(4, 7, 2, "w20251225d1001c0.EHB", news) == 0 &&
+                  s.object(5, 2, 1, "w20251225d1001c0.EHB", news) == 0,
+              "service and group information and images are something else");
+        check(s.object(6, 0, 0, "w20251225d1001c0.EHB", news) == 1 && s.object(7, 0, 0, "4F2A", news) == 0, "without that type the old names count");
+        check(s.object(8, 7, 1, "a", news, motParameter(0x21, {2})) == 0 && s.object(9, 7, 1, "b", news, motParameter(0x21, {1, 2})) == 1,
+              "what is only for the advanced profile is passed over");
+    }
+    {
+        // The carousel goes round. Every file is read once, and again when it has changed.
+        Processor s;
+        size_t told = 0;
+        for (int round = 0; round < 3; round++) {
+            told += s.object(1, 7, 1, "a", news);
+            told += s.object(2, 7, 1, "b", file(0x1002, "Concert"));
+            told += s.object(1, 7, 1, "a", file(0x1003, "Radio play"), {}, 2);   // (another carousel with the same ids)
+        }
+        check(told == 3, "a file that comes round is read once");
+        check(s.object(1, 7, 1, "a", file(0x1001, "Late news")) == 1 && s.got.back().events[0].title == "Late news", "and again when it has changed under its id");
+        s.p.setEnsembleId(ECC, EID);
+        check(s.object(1, 7, 1, "a", file(0x1001, "Late news")) == 1, "or when another ensemble is known, since it decides which services are meant");
+    }
+}
+
 int main() {
     testStandard();
     testServices();
     testTimes();
     testTexts();
     testDamaged();
+    testObjects();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

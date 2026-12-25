@@ -27,8 +27,13 @@ public:
     // Set TS output callback
     void setOutput(TsCallback callback) { muxer_.setOutput(std::move(callback)); }
 
-    // Configure ensemble
+    // Configure ensemble (the id becomes the one of the TS)
     void setEnsemble(uint16_t eid, const std::string& name, const std::string& provider = "DAB");
+
+    // The ensemble as its FIC names it: its extended country code (FIG 0/9) and
+    // its EId, 0 = not known (yet). The programme guide names both with its
+    // services, because it may also list those of other ensembles
+    void setEnsembleId(uint8_t ecc, uint16_t eid);
 
     // Add a service
     void addService(const TsService& service);
@@ -79,9 +84,6 @@ public:
     // did not match): a DAB+ decoder corrects it with the RS code of its
     // superframes, for the others it is lost
     void feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_t invalid_scids, uint64_t damaged_scids);
-
-    // Flush any buffered early schedules to muxer
-    void flushEarlySchedules();
 
     // Update service label
     void updateServiceLabel(uint16_t sid, const std::string& name);
@@ -154,8 +156,9 @@ public:
     /// A complete object of the MOT carousel of a data service (what the
     /// packet decoders of the data subchannels call; public for tests)
     void onMotObject(uint16_t transport_id, const MOTHeaderInfo& header, const uint8_t* data, size_t len);
-    /// The same from a carousel of its own (source: a packet subchannel or
-    /// the X-PAD of an audio service; transport ids are per carousel)
+    /// The same with its origin: a packet subchannel or the X-PAD of an audio
+    /// service. (Each packet address of a subchannel is a carousel of its own,
+    /// with its own transport ids and names.)
     void onMotObject(uint32_t source, uint16_t transport_id, const MOTHeaderInfo& header, const uint8_t* data,
                      size_t len);
 
@@ -188,7 +191,6 @@ private:
 
     // TS muxer
     TsMuxer muxer_;
-    bool muxer_configured_{false};
 
     // A subchannel with audio and what runs for it. Services may share one
     // (the variants of a station between their regional programmes): it is
@@ -221,8 +223,8 @@ private:
     std::map<uint8_t, std::unique_ptr<PacketDecoder>> epg_decoders_;
     static constexpr size_t MAX_DATA_SUBCHANNELS = 8;
     std::set<uint8_t> data_subchannels_;
-    std::map<uint64_t, uint32_t> processed_files_;  // carousel and MOT transport id -> hash of the EHB file parsed
-    std::set<uint64_t> mot_objects_seen_;            // carousels and transport ids that were logged
+    std::map<uint64_t, uint32_t> files_read_;   // programme information: carousel and transport id -> hash of the file
+    std::set<uint64_t> mot_objects_seen_;       // carousels and transport ids that were logged
 
     // The announcements on air, and what RDS says about the services: PTY, and
     // TP/TA from the announcements
@@ -232,9 +234,8 @@ private:
     // The programme guide in the X-PAD of an audio service
     void attachXpadSpi(uint8_t subchannel_id);
     EhbParser ehb_parser_;
-
-    // Buffer for early EPG schedules (before muxer configured) - SAME as test_custom_muxer
-    std::map<uint16_t, EpgSchedule> early_schedules_;
+    uint8_t ecc_{0};
+    uint16_t eid_{0};
 
     // Service info
     std::vector<TsService> services_;
