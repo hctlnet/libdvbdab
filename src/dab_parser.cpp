@@ -242,16 +242,28 @@ bool DABParser::process_eti_frame(const uint8_t* frame, size_t len) {
     return labelled_;
 }
 
-// Services and subchannels the FIC no longer has: FIG 0/1 and 0/2 come ten
-// times a second, what was not in them for STALE_FRAMES frames is gone
+// Drops what the FIC no longer has. FIG 0/1 and 0/2 come ten times a second, and what is
+// said about a service once a second: whatever has not come for STALE_FRAMES frames is
+// gone. (By then a subchannel may belong to another service, and a sender that changes
+// from a static to a dynamic programme type does not withdraw the static one.)
 void DABParser::drop_stale() {
+    const auto drop = [this](auto& told) {
+        for (auto it = told.begin(); it != told.end();) {
+            if (fic_frame_ - it->second.frame > STALE_FRAMES) it = told.erase(it);
+            else ++it;
+        }
+    };
+    drop(subch_language_);
+    drop(pty_static_);
+    drop(pty_dynamic_);
+    drop(announcement_support_);
+    drop(xpad_spi_);
+
     for (auto it = service_map_.begin(); it != service_map_.end();) {
         auto seen = service_seen_.find(it->first);
         if (seen != service_seen_.end() && fic_frame_ - seen->second > STALE_FRAMES) {
             LOG_DEBUG(FIC, "service 0x" << std::hex << it->first << std::dec << " is gone");
             service_labels_.erase(it->first);
-            pty_static_.erase(it->first);
-            pty_dynamic_.erase(it->first);
             service_seen_.erase(seen);
             it = service_map_.erase(it);
         } else {
@@ -262,7 +274,6 @@ void DABParser::drop_stale() {
         auto seen = subch_seen_.find(it->first);
         if (seen != subch_seen_.end() && fic_frame_ - seen->second > STALE_FRAMES) {
             subch_seen_.erase(seen);
-            subch_language_.erase(it->first);
             it = subchannels_.erase(it);
         } else {
             ++it;
@@ -389,7 +400,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 } else {
                     if (pos + 2 > len) break;
                     if (!(data[pos] & 0x40)) {   // in the MSC, in stream mode
-                        subch_language_[data[pos] & 0x3F] = data[pos + 1];
+                        subch_language_[data[pos] & 0x3F] = {data[pos + 1], fic_frame_};
                     }
                     pos += 2;
                 }
@@ -451,7 +462,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 uint8_t pty = data[pos] & 0x1F;
                 pos++;
                 if (with_coarse_code) pos++;
-                (dynamic ? pty_dynamic_ : pty_static_)[sid] = pty;
+                (dynamic ? pty_dynamic_ : pty_static_)[sid] = {pty, fic_frame_};
             }
             break;
         }
@@ -705,7 +716,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 }
                 // (the FIG lists all the user applications of the component)
                 if (!pd && scids == 0) {
-                    if (spi_type) xpad_spi_[sid] = spi_type;
+                    if (spi_type) xpad_spi_[sid] = {spi_type, fic_frame_};
                     else xpad_spi_.erase(sid);
                 }
             }
@@ -723,7 +734,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 int n = data[pos + 4] & 0x1F;
                 pos += 5;
                 if (pos + n > len) break;
-                announcement_support_[sid] = {asu, std::vector<uint8_t>(data + pos, data + pos + n)};
+                announcement_support_[sid] = {{asu, {data + pos, data + pos + n}}, fic_frame_};
                 pos += n;
             }
             break;
@@ -1070,17 +1081,17 @@ void DABParser::build_ensemble() {
         svc.protection_level = sc.protlvl;
         svc.eep_protection = (sc.eepprot == 1);
         auto lang = subch_language_.find(sc.subchid);
-        if (lang != subch_language_.end()) svc.language = lang->second;
+        if (lang != subch_language_.end()) svc.language = lang->second.value;
         // what the service is (static) before what is on right now (dynamic)
-        if (auto st = pty_static_.find(sid); st != pty_static_.end()) svc.pty = st->second;
+        if (auto st = pty_static_.find(sid); st != pty_static_.end()) svc.pty = st->second.value;
         if (svc.pty == 0) {
-            if (auto dy = pty_dynamic_.find(sid); dy != pty_dynamic_.end()) svc.pty = dy->second;
+            if (auto dy = pty_dynamic_.find(sid); dy != pty_dynamic_.end()) svc.pty = dy->second.value;
         }
         if (auto as = announcement_support_.find(sid); as != announcement_support_.end()) {
-            svc.announcement_support = as->second.first;
-            svc.announcement_clusters = as->second.second;
+            svc.announcement_support = as->second.value.types;
+            svc.announcement_clusters = as->second.value.clusters;
         }
-        if (auto x = xpad_spi_.find(sid); x != xpad_spi_.end()) svc.xpad_spi_type = x->second;
+        if (auto x = xpad_spi_.find(sid); x != xpad_spi_.end()) svc.xpad_spi_type = x->second.value;
 
         e.services.push_back(svc);
     }

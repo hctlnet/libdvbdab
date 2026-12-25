@@ -440,11 +440,57 @@ static void test_short_time() {
     check(std::abs(t.time() - static_cast<double>(start) - 0.24) < 0.01, "the long form counts at once and takes precedence over the short one");
 }
 
+// What the FIC used to say about a service and no longer does
+static void test_said_no_more() {
+    Tuned t;
+    const std::vector<Bytes> labels = t.fic.labels;
+    const Bytes language = fig0(5, {0x01, 0x09}), fixed_type = fig0(17, {0x10, 0x01, 0x00, 10}),
+                type_now = fig0(17, {0x10, 0x01, 0x80, 1}), announcements = fig0(18, {0x10, 0x01, 0x00, 0x02, 0x01, 0x05}),
+                guide = fig0(13, {0x10, 0x01, 0x01, 0x00, 0xE2, 0x08, 0x3C});
+    const auto all = [](const DABService& s) {
+        return s.language == 0x09 && s.pty == 10 && s.announcement_support == 0x0002 && s.xpad_spi_type == 8;
+    };
+    t.fic.labels.insert(t.fic.labels.end(), {language, fixed_type, announcements, guide});
+    t.run(20);
+    check(all(t.get(0x1001)), "language, programme type, announcement support and guide of a service");
+    // each of them only every five seconds, much less often than the standard asks for
+    for (int i = 0; i < 6; i++) {
+        t.fic.labels = {cat({language, fixed_type}), cat({announcements, guide})};
+        t.run(2);
+        if (t.changed) break;
+        t.fic.labels = labels;
+        t.run(208);
+        if (t.changed) break;
+    }
+    check(!t.changed && all(t.get(0x1001)), "they stay while they are repeated");
+
+    t.fic.labels = labels;
+    t.fic.labels.push_back(type_now);
+    t.run(250);
+    check(!t.changed && all(t.get(0x1001)), "and for some seconds after the last time");
+    t.run(200);
+    const DABService s = t.get(0x1001);
+    check(s.pty == 1 && !s.language && !s.announcement_support && s.announcement_clusters.empty() && !s.xpad_spi_type && s.label == "One",
+          "then only what is still sent counts: the dynamic programme type instead of the static one");
+    check(t.changed && t.changed <= 4, "the ensemble reports that it has changed");
+
+    // the subchannel goes to another service
+    t.fic.labels.push_back(language);
+    t.run(10);
+    check(t.get(0x1001).language == 0x09, "a language again");
+    t.fic.labels = {labels[0], label(1, 0x1003, "Three"), labels[2]};
+    t.fic.config2 = fig0(2, cat({service(0x1003, 1, true), service(0x1002, 2, true)}));
+    t.run(600);
+    check(t.get(0x1003).label == "Three" && !t.get(0x1003).language && !find(t.p.get_ensemble(), 0x1001),
+          "a service does not inherit the language of the one that had its subchannel before");
+}
+
 int main() {
     set_log_callback([](LogLevel, const char*, const char*) {});
 
     test_foreign_and_labels();
     test_short_time();
+    test_said_no_more();
 
     check(dvbdab_version() == (DVBDAB_VERSION_MAJOR << 16 | DVBDAB_VERSION_MINOR << 8 | DVBDAB_VERSION_PATCH) &&
               std::string(dvbdab_version_string()) == std::to_string(DVBDAB_VERSION_MAJOR) + "." +

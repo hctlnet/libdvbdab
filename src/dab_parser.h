@@ -9,7 +9,8 @@
  * - Ensemble information (EId, label)
  * - Service information (SId, labels, audio/data type)
  * - Subchannel configuration (bitrate, protection)
- * - EPG subchannel detection (FIG 0/13)
+ * - Details of a service: language, programme type, announcements, a
+ *   programme guide in its X-PAD
  *
  * FIG types parsed:
  * - FIG 0/0: Ensemble information
@@ -243,8 +244,17 @@ private:
     std::map<int, int64_t> subch_seen_;
     uint32_t revision_ = 0;
 
+    // What the FIC says about a service or a subchannel, and the FIC frame it was last in
+    template <class T> struct Told {
+        T value{};
+        int64_t frame{0};
+    };
     // Announcement support of a service (FIG 0/18): its ASu flags and clusters
-    std::map<uint32_t, std::pair<uint16_t, std::vector<uint8_t>>> announcement_support_;
+    struct AnnouncementSupport {
+        uint16_t types{0};
+        std::vector<uint8_t> clusters;
+    };
+    std::map<uint32_t, Told<AnnouncementSupport>> announcement_support_;
     // Announcements on air (FIG 0/19), by cluster; one that is not repeated
     // for ANNOUNCEMENT_TIMEOUT_FRAMES is over (it is sent at least once a
     // second while it lasts, EN 300 401 clause 8.1.6.2; its end may be lost)
@@ -258,12 +268,12 @@ private:
     static constexpr int64_t ANNOUNCEMENT_TIMEOUT_FRAMES = 209;   // 5 s
     void expire_announcements();
     // The X-PAD application type of the programme guide of a service (FIG 0/13)
-    std::map<uint32_t, uint8_t> xpad_spi_;
+    std::map<uint32_t, Told<uint8_t>> xpad_spi_;
 
     // Language of a subchannel (FIG 0/5), programme type of a service (FIG 0/17)
-    std::map<int, uint8_t> subch_language_;
-    std::map<uint32_t, uint8_t> pty_static_;
-    std::map<uint32_t, uint8_t> pty_dynamic_;
+    std::map<int, Told<uint8_t>> subch_language_;
+    std::map<uint32_t, Told<uint8_t>> pty_static_;
+    std::map<uint32_t, Told<uint8_t>> pty_dynamic_;
 
     // FIG 0/9
     bool has_country_ = false;
