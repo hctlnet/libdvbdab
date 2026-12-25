@@ -18,6 +18,7 @@ namespace dvbdab {
 /// A logo of a service as the service information says it
 struct SpiLogo {
     uint32_t sid{0};      ///< service (of a bearer in the dab: domain)
+    bool has_ensemble{false};   ///< whether that bearer names its ensemble, too
     uint8_t ecc{0};       ///< country and ensemble of that bearer
     uint16_t eid{0};
     std::string url;      ///< ContentName of the MOT object with the image

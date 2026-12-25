@@ -1,112 +1,74 @@
 #pragma once
-// EHB (EPG/Schedule) Parser
-// Parses DAB EPG Binary format (ETSI TS 102 371) broadcast via MOT carousel
-// EHB = EPG binary file containing scheduleInfo element
-//
-// Based on working Python implementation from eti-na-parser project.
+/**
+ * @file ehb_parser.hpp
+ * @brief The programme information files of the DAB programme guide (SPI), in
+ *        their binary form (ETSI TS 102 371): what the services broadcast and when
+ *
+ * Such a file (".EHB" with most encoders) comes in the MOT carousel of a
+ * programme guide. It holds the programmes of one day, as a rule for one service.
+ */
 
-#include <cstdint>
+#include "mot_decoder.hpp"
 #include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <functional>
 #include <string>
 #include <vector>
-#include <map>
-#include <functional>
-#include <ctime>
 
 namespace dvbdab {
 
-// EPG event structure
+/// A programme at one time. A programme that is broadcast several times gives one for each time.
 struct EpgEvent {
     std::string title;
     std::string description;
     time_t start_time = 0;
-    uint32_t duration_seconds = 0;  // Duration in seconds
-    uint32_t event_id = 0;          // Event ID (can be 3 bytes)
+    uint32_t duration_seconds = 0;
+    uint32_t event_id = 0;           ///< the shortId of the programme (24 bits)
+
+    /// The duration of a programme that is longer than the file can express (a
+    /// good 18 hours): it goes on until the next one begins
+    static constexpr uint32_t OPEN_END = 86400;
 };
 
-// Schedule for a single service
+/// The programmes a file has for one service
 struct ServiceSchedule {
-    uint16_t service_id = 0;      // DAB service component ID (e.g., 0xdf95)
+    uint16_t service_id = 0;
     std::string service_name;
     std::vector<EpgEvent> events;
-    time_t base_date = 0;         // Base date from filename
-    std::string language;         // Default language of the file (ISO 639, two or three letters); empty: not said
+    time_t base_date = 0;            ///< the day in the name of the file (midnight UTC); 0: there is none
+    std::string language;            ///< default language of the file (ISO 639, two or three letters); empty: not said
+    /// The period the file is for, 0 = not given. The file is complete for this
+    /// period: whatever only an earlier file had there is cancelled.
+    time_t scope_start = 0;
+    time_t scope_end = 0;
 };
 
-// Callback for parsed schedules
+/// Called for each service a file has programmes for
 using EhbScheduleCallback = std::function<void(const ServiceSchedule& schedule)>;
 
 class EhbParser {
 public:
-    EhbParser();
+    /// The ensemble the files are received in (0 = not known). They may also
+    /// cover services of other ensembles, which are left out.
+    void setEnsemble(uint8_t ecc, uint16_t eid) { ecc_ = ecc; eid_ = eid; }
 
-    // Parse an EHB file (ETSI TS 102 371 binary format)
-    // filename: e.g., "w20251220ddf95c0.EHB"
-    // data: raw EHB file content
-    // len: file length
-    bool parse(const std::string& filename, const uint8_t* data, size_t len);
-
-    // Set callback for parsed schedules
     void setScheduleCallback(EhbScheduleCallback cb) { schedule_callback_ = std::move(cb); }
 
-    // Get last parsed schedule
+    /// Reads a file with the header it was sent with. Returns false if it is
+    /// not such a file or has nothing for a service of this ensemble.
+    bool parse(const MOTHeaderInfo& header, const uint8_t* data, size_t len);
+
+    /// The same for a file of which only the name is known
+    bool parse(const std::string& filename, const uint8_t* data, size_t len);
+
+    /// The last one the callback was called with
     const ServiceSchedule& getLastSchedule() const { return last_schedule_; }
 
 private:
-    // Parse filename to extract date and service ID
-    bool parseFilename(const std::string& filename, time_t& base_date, uint16_t& service_id);
-
-    // Parse string/token table from EHB data
-    bool parseStringTable(const uint8_t* data, size_t len, size_t& end_offset);
-
-    // Decode string with inline token expansion
-    // Token bytes: 0x01-0x08, 0x0b, 0x0c, 0x0e-0x13 (NOT 0x09 tab, 0x0a newline, 0x0d CR)
-    std::string decodeTokenString(const uint8_t* data, size_t len);
-
-    // Expand tokens in a string
-    std::string expandTokens(const std::string& text);
-
-    // Parse standard ETSI TS 102 371 TLV format
-    bool parseEtsiFormat(const std::string& filename, const uint8_t* data, size_t len);
-
-    // Parse schedule element (tag 0x21)
-    void parseScheduleElement(const uint8_t* data, size_t len);
-
-    // Parse programme element (tag 0x1C)
-    void parseProgrammeElement(const uint8_t* data, size_t len);
-
-    // Parse mediaDescription element (tag 0x13)
-    void parseMediaDescription(const uint8_t* data, size_t len, EpgEvent& event);
-
-    // Parse location element (tag 0x19)
-    void parseLocationElement(const uint8_t* data, size_t len, EpgEvent& event);
-
-    // Parse time element (tag 0x2C)
-    void parseTimeElement(const uint8_t* data, size_t len, EpgEvent& event);
-
-    // Parse time point per ETSI TS 102 371 section 4.7.4
-    // Handles MJD date encoding and LTO (Local Time Offset)
-    void parseTimePoint(const uint8_t* data, size_t len, time_t& result);
-
-    // Parse string element with optional xml:lang attribute
-    std::string parseStringElement(const uint8_t* data, size_t len);
-
-    // String table (index -> string)
-    std::map<uint8_t, std::string> string_table_;
-
-    // Limits: a file must not grow into much more than it is by its tokens
-    // (a token of 32 KB in strings of nothing but token bytes)
-    static constexpr size_t MAX_FILE = 1024 * 1024;
-    static constexpr size_t MAX_TOKEN = 1024;
-    static constexpr size_t MAX_TEXT = 8192;              // one string, expanded
-    static constexpr size_t MAX_EXPANDED = 4 * 1024 * 1024;   // all strings of a file
-    static constexpr size_t MAX_EVENTS = 4096;
-    size_t expanded_ = 0;
-
-    // Last parsed schedule
+    uint8_t ecc_{0};
+    uint16_t eid_{0};
     ServiceSchedule last_schedule_;
-
-    // Callback
     EhbScheduleCallback schedule_callback_;
 };
 

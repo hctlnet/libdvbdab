@@ -61,13 +61,9 @@ int main(int argc, char* argv[]) {
     });
 
     decoder.setMotCallback([&](uint16_t tid, const MOTHeaderInfo& info, const uint8_t* data, size_t len) {
-        if (seen_tids.count(tid)) return;
-        seen_tids.insert(tid);
-
-        // Parse EHB files
-        if (info.content_name.find(".EHB") != std::string::npos) {
-            ehb_parser.parse(info.content_name, data, len);
-        }
+        // The parser decides whether an object is a file of the guide, because
+        // senders name them as they like
+        if (!seen_tids.count(tid) && ehb_parser.parse(info, data, len)) seen_tids.insert(tid);
     });
 
     manager.setEtiCallback([&](const StreamKey& key, const uint8_t* data, size_t len, uint16_t) {
@@ -106,7 +102,7 @@ int main(int argc, char* argv[]) {
     }
 
     printf("\n=== Summary ===\n");
-    printf("EHB files processed: %zu\n", seen_tids.size());
+    printf("Files of the guide: %zu\n", seen_tids.size());
     printf("Services with EPG: %zu\n", schedules.size());
 
     size_t total_events = 0;

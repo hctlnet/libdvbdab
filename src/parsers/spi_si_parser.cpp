@@ -1,4 +1,5 @@
 #include "spi_si_parser.hpp"
+#include "spi_tlv.hpp"
 #include <algorithm>
 
 namespace dvbdab {
@@ -22,40 +23,9 @@ constexpr size_t MAX_LOGOS = 4096;
 constexpr size_t MAX_URL = 255;
 constexpr int MAX_DEPTH = 8;
 
-// An element or attribute: a tag, a length of 1, 3 (0xFE) or 4 (0xFF) bytes,
-// its bytes. False when it does not fit into what is left.
-struct Item {
-    uint8_t tag;
-    const uint8_t* data;
-    size_t len;
-};
-
-bool next(const uint8_t* d, size_t len, size_t& pos, Item& it) {
-    if (pos + 2 > len) return false;
-    it.tag = d[pos];
-    size_t n = d[pos + 1];
-    size_t head = 2;
-    if (n == 0xFE) {
-        if (pos + 4 > len) return false;
-        n = static_cast<size_t>(d[pos + 2]) << 8 | d[pos + 3];
-        head = 4;
-    } else if (n == 0xFF) {
-        if (pos + 5 > len) return false;
-        n = static_cast<size_t>(d[pos + 2]) << 16 | static_cast<size_t>(d[pos + 3]) << 8 | d[pos + 4];
-        head = 5;
-    }
-    if (n > len - pos - head) return false;
-    it.data = d + pos + head;
-    it.len = n;
-    pos += head + n;
-    return true;
-}
-
-struct Bearer {
-    uint32_t sid;
-    uint8_t ecc;
-    uint16_t eid;
-};
+// Gets the next element or attribute. One that claims to be longer than its
+// parent ends the reading, because the file is not what it says it is.
+bool next(SpiItems& items, SpiItem& item) { return items.next(item) && item.whole; }
 
 struct Picture {
     std::string url;
@@ -64,10 +34,9 @@ struct Picture {
 };
 
 // multimedia: where the image is and what it is
-bool multimedia(const Item& mm, Picture& p) {
-    size_t pos = 0;
-    Item a;
-    while (next(mm.data, mm.len, pos, a)) {
+bool multimedia(const SpiItem& element, Picture& p) {
+    SpiItem a;
+    for (SpiItems attributes(element); next(attributes, a);) {
         switch (a.tag) {
             case ATTR_MM_URL:
                 if (a.len == 0 || a.len > MAX_URL) return false;
@@ -91,42 +60,29 @@ bool multimedia(const Item& mm, Picture& p) {
 
 // service: its bearers in the dab: domain and the images of its
 // mediaDescription elements
-void service(const Item& svc, SpiServiceInfo& out) {
-    std::vector<Bearer> bearers;
+void service(const SpiItem& element, SpiServiceInfo& out) {
+    std::vector<SpiBearer> bearers;
     std::vector<Picture> pictures;
-    size_t pos = 0;
-    Item e;
-    while (next(svc.data, svc.len, pos, e)) {
+    SpiItem e, a;
+    for (SpiItems items(element); next(items, e);) {
         if (e.tag == TAG_BEARER) {
-            // id: Rfa, Ens flag, X-PAD flag, SId flag, SCIdS (4 bits); ECC; EId; SId of 16 or 32 bits
-            size_t p2 = 0;
-            Item a;
-            while (next(e.data, e.len, p2, a)) {
-                if (a.tag != ATTR_ID || a.len < 6) continue;
-                bool long_sid = a.data[0] & 0x10;
-                if (a.len != (long_sid ? 8u : 6u)) continue;
-                Bearer b;
-                b.ecc = a.data[1];
-                b.eid = static_cast<uint16_t>(a.data[2] << 8 | a.data[3]);
-                b.sid = long_sid ? static_cast<uint32_t>(a.data[4]) << 24 | static_cast<uint32_t>(a.data[5]) << 16 |
-                                       static_cast<uint32_t>(a.data[6]) << 8 | a.data[7]
-                                 : static_cast<uint32_t>(a.data[4]) << 8 | a.data[5];
-                if (bearers.size() < 16) bearers.push_back(b);
+            SpiBearer b;
+            for (SpiItems attributes(e); next(attributes, a);) {
+                if (a.tag == ATTR_ID && a.len && readSpiBearer(a.data, a.len, b) == a.len && bearers.size() < 16) bearers.push_back(b);
             }
         } else if (e.tag == TAG_MEDIA_DESCRIPTION) {
-            size_t p2 = 0;
-            Item m;
-            while (next(e.data, e.len, p2, m)) {
+            for (SpiItems parts(e); next(parts, a);) {
                 Picture p;
-                if (m.tag == TAG_MULTIMEDIA && multimedia(m, p) && pictures.size() < 32) pictures.push_back(p);
+                if (a.tag == TAG_MULTIMEDIA && multimedia(a, p) && pictures.size() < 32) pictures.push_back(p);
             }
         }
     }
-    for (const Bearer& b : bearers) {
+    for (const SpiBearer& b : bearers) {
         for (const Picture& p : pictures) {
             if (out.logos.size() >= MAX_LOGOS) return;
             SpiLogo l;
             l.sid = b.sid;
+            l.has_ensemble = b.has_ensemble;
             l.ecc = b.ecc;
             l.eid = b.eid;
             l.url = p.url;
@@ -140,24 +96,21 @@ void service(const Item& svc, SpiServiceInfo& out) {
 
 // serviceInformation or ensemble: services are children of either (of the
 // ensemble with DAB, of serviceInformation with DRM)
-void container(const uint8_t* d, size_t len, SpiServiceInfo& out, int depth) {
-    size_t pos = 0;
-    Item e;
-    while (next(d, len, pos, e)) {
+void container(const SpiItem& element, SpiServiceInfo& out, int depth) {
+    SpiItem e, a;
+    for (SpiItems items(element); next(items, e);) {
         if (e.tag == TAG_SERVICE) {
             service(e, out);
         } else if (e.tag == TAG_ENSEMBLE && depth < MAX_DEPTH) {
             // its id: ECC and EId
-            size_t p2 = 0;
-            Item a;
-            while (next(e.data, e.len, p2, a)) {
+            for (SpiItems attributes(e); next(attributes, a);) {
                 if (a.tag == ATTR_ID && a.len == 3 && !out.has_ensemble) {
                     out.has_ensemble = true;
                     out.ecc = a.data[0];
                     out.eid = static_cast<uint16_t>(a.data[1] << 8 | a.data[2]);
                 }
             }
-            container(e.data, e.len, out, depth + 1);
+            container(e, out, depth + 1);
         }
     }
 }
@@ -166,10 +119,11 @@ void container(const uint8_t* d, size_t len, SpiServiceInfo& out, int depth) {
 
 bool parseSpiServiceInformation(const uint8_t* data, size_t len, SpiServiceInfo& out) {
     out = SpiServiceInfo{};
-    size_t pos = 0;
-    Item top;
-    if (!data || !next(data, len, pos, top) || top.tag != TAG_SERVICE_INFORMATION) return false;
-    container(top.data, top.len, out, 0);
+    if (!data) return false;
+    SpiItems file(data, len);
+    SpiItem top;
+    if (!next(file, top) || top.tag != TAG_SERVICE_INFORMATION) return false;
+    container(top, out, 0);
     return true;
 }
 
