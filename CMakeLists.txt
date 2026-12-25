@@ -66,6 +66,7 @@ pkg_check_modules(PUGIXML REQUIRED pugixml)
 # ============================================================================
 add_library(dvbdab STATIC
     src/parsers/udp_extractor.cpp
+    src/parsers/mot_decoder.cpp
     src/parsers/packet_decoder.cpp
     src/parsers/spi_parser.cpp
     src/parsers/ehb_parser.cpp
@@ -229,6 +230,7 @@ add_executable(test_stream_processor
     src/output/charsets.cpp
     src/output/rds_uecp.cpp
     src/parsers/udp_extractor.cpp
+    src/parsers/mot_decoder.cpp
     src/parsers/packet_decoder.cpp
     src/parsers/ehb_parser.cpp
     src/parsers/spi_si_parser.cpp
@@ -245,6 +247,7 @@ target_link_libraries(test_stream_processor ZLIB::ZLIB)
 add_executable(test_packet_mode
     tests/test_packet_mode.cpp
     src/parsers/udp_extractor.cpp
+    src/parsers/mot_decoder.cpp
     src/parsers/packet_decoder.cpp
     src/parsers/pf_reassembler.cpp
     src/ensemble_manager.cpp
@@ -383,8 +386,8 @@ endforeach()
 # ----------------------------------------------------------------------------
 if(NOT DVBDAB_FUZZ)
 
-foreach(t test_edi_input test_eti_input test_ts_inputs test_dabplus_decoder test_pad_rds test_ts_output test_data_limits
-          test_ensemble_changes test_logos test_no_fic test_scanner_clock)
+foreach(t test_edi_input test_eti_input test_ts_inputs test_dabplus_decoder test_pad_rds test_ts_output test_mot
+          test_data_limits test_ensemble_changes test_logos test_no_fic test_scanner_clock)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} dvbdab)
     add_test(NAME ${t} COMMAND ${t})
@@ -445,6 +448,7 @@ install(FILES
 install(FILES
     src/parsers/udp_extractor.hpp
     src/parsers/pf_reassembler.hpp
+    src/parsers/mot_decoder.hpp
     src/parsers/packet_decoder.hpp
     src/parsers/spi_parser.hpp
     src/parsers/spi_si_parser.hpp
