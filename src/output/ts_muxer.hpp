@@ -317,7 +317,7 @@ private:
         size_t part{0};              // the one that is on
         int64_t part_pts{-1};        // since when (-1: not sent yet)
         std::string text;            // the part that is on, in the RDS character set
-        bool ab{false};              // A/B flag, changes with the text
+        bool fresh{false};           // not sent yet: its first frame changes the A/B flag
         std::vector<uint8_t> frame;
         std::vector<uint8_t> plus_frame;  // its RT+ tags, when it has some
         std::vector<uint8_t> label_frame; // the whole label, for receivers that know that

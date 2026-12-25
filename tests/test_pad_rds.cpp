@@ -313,15 +313,29 @@ int main() {
         };
         check(at(label, mark) < ts.size() && at(command, at(label, mark)) < ts.size(),
               "the label and its DL Plus tags are in the TS as UECP has them for DAB");
+        // the A/B flag is changed for a new text only: not by the same text sent again 3 s later. The
+        // configuration byte (bit 0) before the text, in every RadioText message (MEC 0x0A, DSN, PSN, length)
+        auto toggles = [&](size_t from) {
+            const Bytes head = {0x0A, 0x00, 0x00, 0x0F}, text = {'A', 'r', 't', 'i', 's', 't', ' ', '-'};
+            std::string out;
+            for (size_t p = from; (p = at(head, p)) < ts.size(); p++)
+                if (at(text, p) == p + 5) out += static_cast<char>('0' + (ts[p + 4] & 1));
+            return out;
+        };
+        run(90000 + 1000 * 2160);
+        run(90000 + 1200 * 2160);
+        const std::string flags = toggles(0);
+        check(flags.size() >= 3 && flags[0] == '1' && flags.find('1', 1) == std::string::npos,
+              "the A/B flag is changed when a text goes out first, not when it is sent again");
         mark = ts.size();
         mux.setRadioText(0x1000, "Something else");
-        run(90000 + 400 * 2160);
+        run(90000 + 1600 * 2160);
         check(count(mark) == 0, "with a new RadioText the old tags are gone");
         const Bytes other = {0xAA, 0x0F, 0x00, 'S', 'o', 'm', 'e', 't', 'h', 'i', 'n', 'g', ' ', 'e', 'l', 's', 'e'};
         check(at(other, mark) < ts.size() && at(command, mark) == ts.size(), "and so is the DL Plus command");
         mark = ts.size();
         mux.setRadioText(0x1000, "");
-        run(90000 + 600 * 2160);
+        run(90000 + 1800 * 2160);
         const Bytes removed = {0x00, 0x00, 0x00, 0x03, 0x48, 0x01, 0x01};
         check(at(removed, mark) < ts.size(), "no label: the command that removes it");
 
@@ -428,7 +442,8 @@ int main() {
         check(uecpLabelFrame("").empty() && w.size() == 4 + 5 + 250 + 2 && w[5] == 253 && w[w.size() - 3] == 0xA4,
               "a label of more than 250 bytes is cut between two characters; none without a text");
 
-        // in the TS: the parts take turns, each with the other A/B flag; the whole label goes with them
+        // in the TS: the parts take turns, and each changes the A/B flag when it comes on, not when it is
+        // sent again; the whole label goes with them
         TsMuxer mux;
         std::vector<uint8_t> rds;   // the PES payloads of the RDS PID
         mux.setOutput([&](const uint8_t* d, size_t n) {
@@ -449,21 +464,29 @@ int main() {
         mux.setRadioText(0x1000, text);
         mux.setRadioTextPlus(0x1000, text, tags, false, true);
         for (int i = 0; i < 1000; i++) mux.tick(90000 + i * 2160);   // 24 s
-        // the RadioText frames in order: which part, which A/B flag
+        // the RadioText frames in order: which part came on, whether its first one changes the A/B
+        // flag, and whether one that repeats it does
         std::vector<std::pair<int, int>> seen;
+        bool repeated = false, changed_again = false;
         for (size_t i = 0; i + 5 < rds.size(); i++) {
             if (rds[i] != 0xFE || rds[i + 5] != 0x0A) continue;
             size_t len = rds[i + 8];
             if (len < 1 || i + 9 + len > rds.size()) continue;
             std::string rt(rds.begin() + static_cast<std::ptrdiff_t>(i) + 10, rds.begin() + static_cast<std::ptrdiff_t>(i + 9 + len));
             int part = rt == parts[0].text ? 0 : rt == parts[1].text ? 1 : -1;
-            if (seen.empty() || seen.back().first != part) seen.push_back({part, rds[i + 9] & 1});
+            if (seen.empty() || seen.back().first != part) {
+                seen.push_back({part, rds[i + 9] & 1});
+            } else {
+                repeated = true;
+                if (rds[i + 9] & 1) changed_again = true;
+            }
         }
         bool turns = seen.size() >= 4;
         for (size_t i = 0; turns && i < seen.size(); i++) {
-            turns = seen[i].first == static_cast<int>(i % 2) && (i == 0 || seen[i].second != seen[i - 1].second);
+            turns = seen[i].first == static_cast<int>(i % 2) && seen[i].second == 1;
         }
         check(turns, "in the TS the parts of a long label take turns, each a new RadioText (A/B flag)");
+        check(repeated && !changed_again, "and a part that is sent again while it is on is the same RadioText");
         size_t labels = 0;
         for (auto it = rds.begin(); (it = std::search(it, rds.end(), text.begin(), text.end())) != rds.end(); ++it) labels++;
         check(labels >= 6, "and the whole label goes with every one of them");

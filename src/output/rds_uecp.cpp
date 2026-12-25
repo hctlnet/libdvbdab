@@ -134,12 +134,13 @@ std::vector<uint8_t> uecpEonTrafficFrame(uint16_t pi_tn, uint16_t pi_on, bool tp
                       static_cast<uint8_t>(pi_tn), static_cast<uint8_t>(pi_on >> 8), static_cast<uint8_t>(pi_on)});
 }
 
-std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool ab_flag) {
+std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool toggle_ab) {
     // message element: MEC, data set number, programme service number, message
     // element length, then the RadioText configuration (buffer configuration
-    // 00 = this text alone, number of transmissions 0, A/B flag) and the text
+    // 00 = this text alone, number of transmissions 0, bit 0 = change the A/B
+    // flag, not its state) and the text
     std::vector<uint8_t> msg = {MEC_RT, 0x00, 0x00, static_cast<uint8_t>(1 + rds_text.size()),
-                                static_cast<uint8_t>(ab_flag ? 0x01 : 0x00)};
+                                static_cast<uint8_t>(toggle_ab ? 0x01 : 0x00)};
     msg.insert(msg.end(), rds_text.begin(), rds_text.end());
     return uecpFrame(msg);
 }
