@@ -5,8 +5,8 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 ## Features
 
 - **DAB/DAB+ Audio Decoding**
-  - DAB+ (HE-AAC v2) superframe decoding: FireCode sync, Reed-Solomon
-    correction of superframes with damaged frames (2.12 on), AU CRC check
+  - DAB+ (HE-AAC v2) superframe decoding: Fire code sync, Reed-Solomon
+    correction of superframes with wrong bytes (2.12 on), AU CRC check
   - DAB (MPEG-1 Layer II) frame extraction
   - Dynamic labels (DLS) from the PAD of DAB+ and DAB (MPEG Layer II) audio:
     data groups checked by their CRC, a label only when all its segments
@@ -15,19 +15,22 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 
 - **Lost frames**
   - The frame counter of the ETI frames (FCT) tells lost frames. A DAB+
-    superframe keeps its frames at their place: of one with lost frames the AUs
-    before the first lost one are still put out (with their CRC; SBR codes its
-    envelopes relative to the AU before, the rest waits for the next
-    superframe), one without its first frame (the header) is lost.
+    superframe keeps its frames at their place. If some of them are lost, the
+    AUs that came whole are still put out (with their CRC). With SBR these are
+    only the ones before the first lost AU: SBR codes its envelopes relative to
+    the AU before, so the rest waits for the next superframe. A superframe
+    without its first frame (the header) is lost.
   - The PTS keep the time line: lost AUs and MP2 frames leave a gap.
-  - Wrong bytes (2.12 on): each DAB+ superframe carries a Reed-Solomon code,
+  - Wrong bytes: each DAB+ superframe carries a Reed-Solomon code,
     RS(120, 110), that corrects up to 5 wrong bytes in each of its code words
-    (ETSI TS 102 563 clause 6). An ETI frame from ETI-NA or TS NI whose data
-    CRC does not match (its header CRC does) no longer counts as lost for the
-    DAB+ subchannels: their data goes on marked as damaged, the RS code of
-    the whole superframe corrects it - a damaged superframe header among it -
-    and the CRC of each AU drops what is left. Frames that came right are not
-    touched. For MP2 and data subchannels such a frame is lost, as before.
+    (ETSI TS 102 563 clause 6). When the header of a whole superframe or an AU in
+    it fails its check, the code corrects it, and the CRC of each AU drops what
+    is still wrong. A superframe without errors costs nothing. Since 2.14 this
+    no longer depends on where the frames come from: a receiver that builds ETI
+    frames from what it has decoded itself (DAB from an antenna) gives them CRCs
+    that match even if its Viterbi decoder has left wrong bytes. An ETI frame
+    from ETI-NA or TS NI whose header CRC matches but whose data CRC does not
+    goes to the DAB+ subchannels as well; for the others it is lost.
     A TS NI frame with a lost TS packet comes out shortened: the subchannels
     before the gap are whole and taken, the ones after it fail their AU CRC.
   - EDI without PFT FEC: of an AF packet with lost PF fragments the
@@ -520,7 +523,7 @@ Some EDI streams do not include FIC (Fast Information Channel) data. Without FIC
 - **edi_extract** can extract raw audio data for manual analysis
 - Codec detection works by pattern matching:
   - MP2: Look for 0xFFFC sync word (MPEG-1 Layer II)
-  - DAB+: Look for FireCode CRC in superframe header
+  - DAB+: Look for the Fire code of the superframe header
   - Data: Low bitrate (<16 kbps) subchannels
 
 What this gave for one such stream: [docs/ficless-edi-36e.md](docs/ficless-edi-36e.md).

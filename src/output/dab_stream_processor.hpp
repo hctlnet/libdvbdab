@@ -113,7 +113,7 @@ public:
         uint64_t audio_units{0};      ///< DAB+ AUs or MP2 frames taken out of them
         uint64_t audio_units_lost{0}; ///< DAB+: AUs of lost frames and of superframes without their header
         uint64_t crc_errors{0};       ///< DAB+: AUs dropped by their CRC
-        uint64_t sync_losses{0};      ///< DAB+: superframe sync lost; DAB: frames without an MP2 header
+        uint64_t sync_losses{0};      ///< DAB+: times superframes began somewhere else; DAB: frames without an MP2 header
         uint64_t transcode_errors{0}; ///< AUs the decoder of the transcoder refused
         uint64_t silent_units{0};     ///< AUs the transcoder put out as silence
         uint64_t labels{0};           ///< dynamic labels that came whole

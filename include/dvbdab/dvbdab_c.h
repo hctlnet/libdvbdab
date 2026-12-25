@@ -421,7 +421,8 @@ typedef struct {
     uint64_t audio_units;        /* DAB+ AUs or MP2 frames taken out of them */
     uint64_t audio_units_lost;   /* DAB+: AUs of lost frames and of superframes without their header */
     uint64_t crc_errors;         /* DAB+: AUs dropped by their CRC */
-    uint64_t sync_losses;        /* DAB+: superframe sync lost; DAB: frames without an MP2 header */
+    uint64_t sync_losses;        /* DAB+: how often the superframes began in a new place;
+                                    DAB: frames without an MP2 header */
     uint64_t transcode_errors;   /* AUs the decoder of the transcoder refused */
     uint64_t silent_units;       /* AUs the transcoder put out as silence */
     uint64_t labels;             /* dynamic labels that came whole */

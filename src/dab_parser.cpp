@@ -931,8 +931,7 @@ void DABParser::process_no_fic(const uint8_t* frame, size_t len, const ETI_FC& f
             int rate = mp2_frame_start(data, bitrate);
             if (rate == 48) s.mp2_48++;
             if (rate == 24) s.mp2_24[fc.fct % 2]++;
-            bool zero = std::all_of(data, data + 11, [](uint8_t b) { return b == 0; });
-            if (!zero && firecode_check(data)) s.fire[fc.fct % 5]++;
+            if (firecode_check(data)) s.fire[fc.fct % 5]++;
         }
         if (s.frames < NO_FIC_WINDOW) continue;
 

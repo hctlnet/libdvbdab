@@ -94,13 +94,12 @@ public:
     // place in the superframe; of a superframe with lost frames the AUs that
     // came complete (and pass their CRC) are still put out, one without its
     // first frame (the header) is lost.
+    //
+    // The data may have wrong bytes: when the header or an AU of a whole
+    // superframe fails its check, the Reed-Solomon code of the superframe
+    // corrects up to 5 of them in each code word, and the CRC of each AU drops
+    // what is left.
     bool feedFrame(const uint8_t* data, size_t len, int64_t frame_no);
-
-    // The same for a frame that came with errors (damaged: the CRC over the
-    // data of its ETI frame did not match): the Reed-Solomon code of the
-    // superframe corrects up to 5 wrong bytes in each code word once the
-    // superframe is whole, the CRC of each AU drops what is left
-    bool feedFrame(const uint8_t* data, size_t len, int64_t frame_no, bool damaged);
 
     // Reset decoder state
     void reset();
@@ -125,7 +124,7 @@ public:
     size_t getCrcErrors() const { return crc_errors_; }
     size_t getAusLost() const { return aus_lost_; }               // AUs in lost frames
     size_t getSuperframesNoHeader() const { return sf_no_header_; } // first frame lost
-    size_t getSyncLosses() const { return sync_losses_; }
+    size_t getSyncLosses() const { return sync_losses_; }         // times superframes began somewhere else
     size_t getRsCorrected() const { return rs_corrected_; }       // bytes the RS code corrected
     size_t getRsFailed() const { return rs_failed_; }             // RS code words beyond correction
     size_t getHeadersRepaired() const { return headers_repaired_; } // headers the RS code made right
@@ -133,11 +132,8 @@ public:
     size_t getPadCrcErrors() const;    // PAD data groups dropped by their CRC
 
 private:
-    // FireCode CRC check (bytes 0-1 vs bytes 2-10)
-    static bool checkFireCode(const uint8_t* buf);
-
-    // AU CRC check (CRC-16 CCITT)
-    static bool checkAuCrc(const uint8_t* buf, size_t len);
+    // The CRC-16 of an AU: its last two bytes
+    static bool checkAuCrc(const uint8_t* au, size_t len);
 
     // Build ADTS header for AAC frame
     void buildAdtsHeader(uint8_t* header, size_t au_len);
@@ -148,8 +144,13 @@ private:
     // Process the superframe collected so far (sf_mask_: the frames it has)
     void processSuperframe();
 
+    // The whole superframe as its Reed-Solomon code corrects it, or nullptr if one
+    // of its frames is missing (each code word then lacks 24 bytes, more than it
+    // can restore)
+    const uint8_t* correctSuperframe();
+
     // Frame idx (0-4) of the superframe being collected
-    void storeFrame(const uint8_t* data, int idx, bool damaged = false);
+    void storeFrame(const uint8_t* data, int idx);
 
     // Process the superframe being collected, if it has a frame
     void finishSuperframe();
@@ -162,9 +163,11 @@ private:
     int other_count_ = 0;         //   the subchannel has that size now
     int64_t sf_start_ = 0;        // frame number of the first frame of the superframe
     uint8_t sf_mask_ = 0;         // frames of it collected (bit 0..4)
+    bool header_ok_ = false;      // its first frame came, with a header whose Fire code is right
 
-    // Superframe buffer (5 frames)
+    // Superframe buffer (5 frames), and the same as the RS code corrected it (empty: not needed yet)
     std::vector<uint8_t> superframe_buf_;
+    std::vector<uint8_t> corrected_buf_;
 
     DabPlusParams params_{};
     AacFrameCallback callback_;
@@ -189,12 +192,6 @@ private:
     size_t rs_corrected_ = 0;
     size_t rs_failed_ = 0;
     size_t headers_repaired_ = 0;
-
-    // The first frame of the superframe being collected has a header whose
-    // FireCode did not match: kept, as the RS code of the whole superframe may
-    // correct it; checked again once the superframe is whole
-    bool header_unchecked_ = false;
-    uint8_t damaged_mask_ = 0;   // frames of the superframe that came with errors (bit 0..4)
 
     // Output buffer for ADTS frame
     std::array<uint8_t, 2048> output_buf_;

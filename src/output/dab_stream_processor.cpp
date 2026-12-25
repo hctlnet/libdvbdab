@@ -602,14 +602,14 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
 
         auto found = subchannels_.find(scid);
         Subchannel* sub = found != subchannels_.end() ? &found->second : nullptr;
-        bool damaged = (damaged_scids >> scid) & 1;
+        // (DAB+ checks its superframes, and corrects wrong bytes, wherever they come from)
         if (sub && sub->dabplus) {
-            sub->dabplus->feedFrame(eti_ni + stream_offset, stream_size, frame_no_, damaged);
+            sub->dabplus->feedFrame(eti_ni + stream_offset, stream_size, frame_no_);
             stream_offset += stream_size;
             continue;
         }
         // Damaged data, for all but DAB+: as lost
-        if (damaged) {
+        if ((damaged_scids >> scid) & 1) {
             stream_offset += stream_size;
             continue;
         }

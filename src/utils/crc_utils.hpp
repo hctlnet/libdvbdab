@@ -150,25 +150,17 @@ constexpr bool CHECKSUMS_CHECKED = false;
 constexpr bool CHECKSUMS_CHECKED = true;
 #endif
 
-// FireCode CRC check - returns true if bytes 0-1 match CRC of bytes 2-10
-// Used for DAB+ superframe synchronization
+// The header of a DAB+ superframe: bytes 0-1 are the Fire code of bytes 2-10. Eleven
+// zeros satisfy the code, too, but cannot be a header, because a header has the
+// start of the second AU in it. They are padding, or a subchannel without content.
 inline bool firecode_check(const uint8_t* buf) {
     uint16_t crc = 0;
-    const uint8_t* ptr = buf + 2;
-    for (int i = 0; i < 9; i++) {
-        crc = (crc << 8) ^ firecode_table[((crc >> 8) ^ ptr[i]) & 0xFF];
+    uint8_t any = 0;
+    for (int i = 2; i < 11; i++) {
+        crc = static_cast<uint16_t>(crc << 8 ^ firecode_table[(crc >> 8 ^ buf[i]) & 0xFF]);
+        any |= buf[i];
     }
-    return !CHECKSUMS_CHECKED || (((crc >> 8) == buf[0]) && ((crc & 0xFF) == buf[1]));
-}
-
-// CRC-16 CCITT verification - returns true if CRC over data (including CRC bytes) is 0
-// This is for verifying data where CRC is appended at the end
-inline bool crc16_ccitt_verify(const uint8_t* data, size_t len) {
-    uint16_t crc = 0xFFFF;
-    for (size_t i = 0; i < len; i++) {
-        crc = (crc << 8) ^ crc16_ccitt_table[((crc >> 8) ^ data[i]) & 0xFF];
-    }
-    return !CHECKSUMS_CHECKED || crc == 0;
+    return !CHECKSUMS_CHECKED || (any && crc >> 8 == buf[0] && (crc & 0xFF) == buf[1]);
 }
 
 } // namespace dvbdab
