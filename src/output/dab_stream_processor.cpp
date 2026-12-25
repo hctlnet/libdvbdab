@@ -8,6 +8,17 @@
 
 namespace dvbdab {
 
+namespace {
+
+constexpr uint8_t XPAD_MOT = 12;   // the X-PAD application type for MOT (EN 300 401, table 27)
+
+// What the MOT decoders of an X-PAD may hold: a slide has a few hundred KB at
+// most, and the guide of a station is much smaller than that of an ensemble
+constexpr size_t MAX_SLIDES = 1024 * 1024;
+constexpr size_t MAX_XPAD_GUIDE = 2 * 1024 * 1024;
+
+} // namespace
+
 DabStreamProcessor::DabStreamProcessor() : logos_([this](uint16_t sid) { return findService(sid) != nullptr; }) {
     ehb_parser_.setScheduleCallback([this](const ServiceSchedule& schedule) {
         onScheduleParsed(schedule);
@@ -345,7 +356,7 @@ void DabStreamProcessor::onDLPlus(uint8_t subchannel_id, const std::string& text
 std::function<void(const uint8_t*, size_t)> DabStreamProcessor::makeSlides(uint8_t subchannel_id) {
     Subchannel& sub = subchannels_[subchannel_id];
     if (!findService(sub.sids.front())->rds_pid && !slide_callback_) return nullptr;
-    sub.slides = std::make_unique<PacketDecoder>();
+    sub.slides = std::make_unique<PacketDecoder>(MAX_SLIDES);
     PacketDecoder* m = sub.slides.get();
     m->setMotCallback([this, subchannel_id](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len) {
         onSlide(subchannel_id, tid, hdr, data, len);
@@ -454,7 +465,9 @@ void DabStreamProcessor::updateServiceXpadSpi(uint16_t sid, uint8_t type) {
 }
 
 // The programme guide in the X-PAD of an audio service that is started: its
-// data groups go through a MOT decoder of their own to the programme guide
+// data groups go through a MOT decoder of their own to the programme guide. If
+// it uses the application type for MOT, there is no slideshow: its slides
+// would be the logos of the guide.
 void DabStreamProcessor::attachXpadSpi(uint8_t subchannel_id) {
     auto it = subchannels_.find(subchannel_id);
     if (it == subchannels_.end() || !it->second.started()) return;
@@ -465,20 +478,26 @@ void DabStreamProcessor::attachXpadSpi(uint8_t subchannel_id) {
     }
     if (type == sub.guide_type) return;
     auto set = [&](uint8_t t, std::function<void(const uint8_t*, size_t)> cb) {
-        if (sub.dabplus) sub.dabplus->setAppDataGroupCallback(t, std::move(cb));
-        else sub.mp2->setAppDataGroupCallback(t, std::move(cb));
+        if (t == XPAD_MOT) {
+            if (sub.dabplus) sub.dabplus->setMotDataGroupCallback(std::move(cb));
+            else sub.mp2->setMotDataGroupCallback(std::move(cb));
+        } else {
+            if (sub.dabplus) sub.dabplus->setAppDataGroupCallback(t, std::move(cb));
+            else sub.mp2->setAppDataGroupCallback(t, std::move(cb));
+        }
     };
-    if (sub.guide_type) set(sub.guide_type, nullptr);
+    if (sub.guide_type) set(sub.guide_type, sub.guide_type == XPAD_MOT ? makeSlides(subchannel_id) : nullptr);
     sub.guide.reset();
     sub.guide_type = type;
     if (!type) return;
-    sub.guide = std::make_unique<PacketDecoder>();
+    sub.guide = std::make_unique<PacketDecoder>(MAX_XPAD_GUIDE);
     uint32_t source = 0x100u + subchannel_id;
     sub.guide->setMotCallback([this, source](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len) {
         onMotObject(source, tid, hdr, data, len);
     });
     PacketDecoder* m = sub.guide.get();
     set(type, [m](const uint8_t* data, size_t len) { m->feedDataGroup(data, len); });
+    if (type == XPAD_MOT) sub.slides.reset();
 }
 
 void DabStreamProcessor::startAllServices() {

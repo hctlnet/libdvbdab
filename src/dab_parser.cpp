@@ -674,12 +674,12 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                     // 6.3.6): CA flag, CAOrg flag, Rfu, X-PAD application
                     // type; DG flag (0: in MSC data groups), Rfu, DSCTy. Its
                     // data groups start with that type and go on with the
-                    // next (clause 7.4.3); the user defined types are 4 to 11
-                    // and 16 to 30.
+                    // next (clause 7.4.3). The user defined types are 4 to 11
+                    // and 16 to 30, and 12 and 13 are for any MOT application.
                     if (!pd && scids == 0 && ua_type == 0x007 && ua_data && ua_len >= 2 &&
                         !(ua_data[0] & 0x80) && !(ua_data[1] & 0x80)) {
                         uint8_t appty = ua_data[0] & 0x1F;
-                        if ((appty >= 4 && appty <= 10) || (appty >= 16 && appty <= 29)) spi_type = appty;
+                        if ((appty >= 4 && appty <= 10) || appty == 12 || (appty >= 16 && appty <= 29)) spi_type = appty;
                     }
 
                     pos += ua_len;

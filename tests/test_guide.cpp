@@ -548,8 +548,9 @@ static void testEit() {
         check(b.eit.text(0x1001) == say(one), "the guide of a service with the same id in another country is left out");
     }
 
-    // A guide in the X-PAD of an audio service: FIG 0/13 names the application type
-    for (uint8_t type : {8}) {
+    // A guide in the X-PAD of an audio service: FIG 0/13 names the application type. With
+    // 12, the type for MOT, nothing else in the FIC tells it from a slideshow.
+    for (uint8_t type : {8, 12}) {
         const std::vector<Entry> one = {{0, 1, "News"}, {1, 1, "Concert"}};
         const Bytes information = item(0x03, item(0x26, cat({item(0x80, {ECC, EID >> 8, EID & 0xFF}),
                                                              item(0x28, cat({bearer(id(0x1001)), logo("logo.png", 2, 128, 128)}))})));
