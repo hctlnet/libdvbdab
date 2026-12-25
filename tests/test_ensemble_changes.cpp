@@ -339,8 +339,30 @@ struct Tuned {
     }
 };
 
-// Labels to their last character
+static Bytes other(Bytes fig0_) { fig0_[1] |= 0x40; return fig0_; }   // OE = 1 in a FIG 0
+
+// What does not concern this ensemble as it is now, and labels down to their last character
 static void test_foreign_and_labels() {
+    {
+        Tuned t;
+        const Bytes guide_12 = fig0(13, {0x10, 0x01, 0x01, 0x00, 0xE2, 0x0C, 0x3C});
+        t.fic.labels.push_back(guide_12);
+        t.run(20);
+        check(t.get(0x1001).xpad_spi_type == 12, "a programme guide in the X-PAD on type 12");
+
+        // Up to V1.4.1 of the standard: OE = 1 is for other ensembles and FM services
+        Bytes ensemble = label(0, 0x4321, "Neighbour"), fm = label(1, 0x1001, "On FM");
+        ensemble[1] |= 0x08;
+        fm[1] |= 0x08;
+        t.fic.labels.insert(t.fic.labels.end(), {ensemble, fm, other(fig0(13, {0x10, 0x01, 0x01, 0x00, 0xE2, 0x08, 0x3C})),
+                                                 other(fig0(17, {0x10, 0x01, 0x00, 5}))});
+        // the next configuration has no guide in the X-PAD of the service
+        t.fic.labels.push_back(fig0(13, {0x10, 0x01, 0x01, 0x00, 0x42, 0x0C, 0x3C}, true));
+        t.run(200);
+        check(!t.changed && t.p.get_ensemble().eid == 0x1234 && t.p.get_ensemble().label == "Ensemble" &&
+                  t.get(0x1001).label == "One" && !t.get(0x1001).pty && t.get(0x1001).xpad_spi_type == 12,
+              "what is said about other ensembles and the next configuration does not count");
+    }
     {
         // UCS-2: the second byte of U+0420 is that of a blank
         Tuned t;
@@ -357,6 +379,15 @@ static void test_foreign_and_labels() {
               "a label in UCS-2 is whole, whatever its last character is");
         check(t.p.get_ensemble().label == "Radio  Eins" && t.get(0x1002).label.empty(),
               "blanks and zero bytes after a label go, those in it stay");
+    }
+    {
+        // the number of clusters had five bits up to V1.4.1
+        Tuned t;
+        t.fic.labels.push_back(fig0(18, {0x10, 0x01, 0x00, 0x02, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x02, 0x00, 0x06, 0x01, 0x05}));
+        t.run(20);
+        check(t.get(0x1001).announcement_clusters.size() == 8 && t.get(0x1002).announcement_clusters == std::vector<uint8_t>{5} &&
+                  t.get(0x1002).announcement_support == 0x0006,
+              "announcement support in eight clusters, and the service after it");
     }
 }
 

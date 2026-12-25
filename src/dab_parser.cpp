@@ -323,6 +323,12 @@ void DABParser::process_fib(const uint8_t* fib) {
     }
 }
 
+// The FIGs of the multiplex configuration in which the C/N flag tells the current
+// configuration from the next one (EN 300 401, clause 6.1)
+static bool has_next_configuration(int ext) {
+    return (ext >= 1 && ext <= 4) || ext == 7 || ext == 8 || ext == 13 || ext == 14;
+}
+
 void DABParser::process_fig(const uint8_t* fig, int fig_len) {
     if (fig_len < 1) return;
 
@@ -336,16 +342,18 @@ void DABParser::process_fig(const uint8_t* fig, int fig_len) {
         pd = (fig[0] >> 5) & 0x01;
         oe = (fig[0] >> 6) & 0x01;
         charset = 0;
-        // C/N = 1 in the FIGs of the multiplex configuration: the next
-        // configuration, sent for six seconds before a reconfiguration. It
-        // becomes the current one (C/N = 0) at the change; until then it
-        // must not be mixed into what is on air.
-        if ((fig[0] & 0x80) && (ext == 1 || ext == 2 || ext == 3 || ext == 4 || ext == 8)) return;
+        // The next configuration is sent for six seconds before a
+        // reconfiguration. It becomes the current one (C/N = 0) at the change;
+        // until then it must not be mixed into what is on air.
+        if ((fig[0] & 0x80) && has_next_configuration(ext)) return;
     } else if (fig_type == 1) {
         // FIG 1: ext in bits 0-2, OE in bit 3, charset in bits 4-7
         ext = fig[0] & 0x07;
         pd = 0;
         charset = (fig[0] >> 4) & 0x0F;
+        // Up to V1.4.1 of the standard OE = 1 marks a label of another
+        // ensemble, or of an FM or AM service
+        if (fig[0] & 0x08) return;
     } else {
         ext = 0;
         pd = 0;
@@ -614,7 +622,9 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
         }
 
         case 13: {
-            // FIG 0/13 - User Application Information
+            // FIG 0/13 - User Application Information. (Up to V1.4.1 of the
+            // standard OE = 1 marks the services of another ensemble.)
+            if (oe) return;
             int pos = 0;
             while (pos < len) {
                 uint32_t sid;
@@ -695,12 +705,13 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
 
         case 18: {
             // FIG 0/18 - Announcement support (clause 8.1.6.1): SId, ASu
-            // flags, Rfa (5 bits), number of clusters (3 bits), the clusters
+            // flags, Rfa, number of clusters, the clusters. The number has 3 bits;
+            // it had 5 up to V1.4.1 of the standard, and the two are zero now.
             int pos = 0;
             while (pos + 5 <= len) {
                 uint32_t sid = (data[pos] << 8) | data[pos + 1];
                 uint16_t asu = static_cast<uint16_t>((data[pos + 2] << 8) | data[pos + 3]);
-                int n = data[pos + 4] & 0x07;
+                int n = data[pos + 4] & 0x1F;
                 pos += 5;
                 if (pos + n > len) break;
                 announcement_support_[sid] = {asu, std::vector<uint8_t>(data + pos, data + pos + n)};
