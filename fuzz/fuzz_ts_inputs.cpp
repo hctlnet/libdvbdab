@@ -1,7 +1,7 @@
 // Fuzz harness: a transport stream into the inputs that take one - a
 // streamer for ETI-NA, a streamer for TS NI, and the scanner. The first byte
-// chooses; the rest is cut into TS packets, the harness sets the sync byte
-// and (for the streamers) the PID.
+// chooses, the second one has the options; the rest is cut into TS packets, the
+// harness sets the sync byte and (for the streamers) the PID.
 
 #include <dvbdab/dvbdab_c.h>
 #include <cstdint>
@@ -34,10 +34,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         size_t at = ts.size();
         ts.insert(ts.end(), data + o, data + o + 188);
         ts[at] = 0x47;
-        if (mode < 2) {  // PID 1000, with payload
-            ts[at + 1] = static_cast<uint8_t>((ts[at + 1] & 0x40) | 0x03);
+        if (mode < 2) {  // PID 1000; the flags (packet damaged, start of a frame ...) stay as they are
+            ts[at + 1] = static_cast<uint8_t>((ts[at + 1] & 0xE0) | 0x03);
             ts[at + 2] = 0xE8;
-            ts[at + 3] = static_cast<uint8_t>((ts[at + 3] & 0x0F) | 0x10);
         }
     }
     size_t step = 188 * (1 + opt % 7);
@@ -58,9 +57,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     memset(&c, 0, sizeof(c));
     c.format = mode == 0 ? DVBDAB_FORMAT_ETI_NA : DVBDAB_FORMAT_TSNI;
     c.pid = 1000;
-    c.eti_padding = 12;
-    c.eti_bit_offset = (opt >> 3) & 7;
-    c.eti_inverted = opt >> 7;
+    c.eti_padding = opt >> 3;
     dvbdab_streamer_t* s = dvbdab_streamer_create(&c);
     if (!s) return 0;
     dvbdab_streamer_set_output(s, on_ts, nullptr);

@@ -3,8 +3,9 @@
 
 All of them are synthetic (no broadcast content): an ensemble with one DAB+
 service as EDI, ETI frames with a DAB+, a DAB and a data subchannel, dynamic
-label segments as PAD, packet mode packets, TS packets. Run it again after a
-change; the files are in the repository.
+label segments as PAD, packet mode packets, and the ensemble again in a
+transport stream, as ETI(NA) and as ETI(NI). Run it again after a change; the
+files are in the repository.
 """
 import os
 import struct
@@ -244,13 +245,65 @@ def mot_seeds():
 
 # ---- TS for the ETI-NA and TS NI inputs and the scanner ----
 
+def eti_ni(n, stream):
+    """Frame n without its unused end: the FIC and one stream on subchannel 1."""
+    words = 1 + 1 + 96 // 4 + len(stream) // 4
+    head = bytes([n % 250, 0x81, (n % 8) << 5 | 1 << 3 | words >> 8, words & 0xFF,
+                  1 << 2, 0, 0x22 << 2, len(stream) // 8, 0xFF, 0xFF])
+    head += struct.pack(">H", crc16(head))
+    main = fic() + bytes(stream)
+    main += struct.pack(">H", crc16(main))
+    sync = b"\xFF\xF8\xC5\x49" if n % 2 else b"\xFF\x07\x3A\xB6"
+    return sync + head + main + b"\xFF" * 6
+
+
+def eti_na(frame):
+    """The multiframe of E1 frames that carries it (ETS 300 799, variant 5592)."""
+    frame = frame.ljust(6144, b"\x55")
+    out, pos = bytearray(), 4
+    for superblock in range(3):
+        rows = [bytearray(240) for _ in range(8)]
+        for r in range(8):
+            for c in range(235):
+                if r < 2 and c % 30 == 0:
+                    if r == 0:
+                        rows[r][c] = (c // 30) << 5 | superblock << 3
+                else:
+                    rows[r][c] = frame[pos]
+                    pos += 1
+        k = 0
+        for i in range(2048):
+            if i % 32 == 0:
+                out.append(0xDF if i // 32 % 2 else 0x9B)
+            elif i % 32 == 16:
+                out.append(0)
+            else:
+                out.append(rows[k % 8][k // 8])
+                k += 1
+    return out
+
+
+def ts_packet(pid, start, counter, payload):
+    return struct.pack(">BHB", 0x47, (0x4000 if start else 0) | pid, 0x10 | (counter & 15)) + payload.ljust(184, b"\xFF")
+
+
 def ts_seeds():
-    for mode in (0, 1, 2):
-        ts = bytearray()
-        for i in range(24):
-            pkt = bytearray([0x47, 0x40 if i % 8 == 0 else 0x00, 0x00, 0x10 | (i & 15)]) + bytes([(i * 7 + k) & 0xFF for k in range(184)])
-            ts += pkt
-        write("ts_inputs", "ts-mode%d.seed" % mode, bytes([mode, 0]) + ts)
+    frames = []
+    for s in range(6):
+        sf = superframe(0x60 + s)
+        frames += [eti_ni(s * 5 + f, sf[f * 72:(f + 1) * 72]) for f in range(5)]
+    e1 = b"".join(bytes(eti_na(f)) for f in frames[:12])
+    na = [ts_packet(1000, False, i, b"\xFF" * 12 + e1[at:at + 172]) for i, at in enumerate(range(0, len(e1), 172))]
+    ni = []
+    for f in frames:
+        data = b"\0" + f[4:]      # the pointer field, and the frame without its sync word
+        ni += [ts_packet(1000, at == 0, len(ni) + at // 184, data[at:at + 184]) for at in range(0, len(data), 184)]
+    # ETI(NI) goes without the unused end of the frames, which makes it two packets for
+    # each. ETI(NA) has 36 packets a frame, and it takes 11 frames until there is audio.
+    write("ts_inputs", "etina.seed", bytes([0, 12 << 3]) + b"".join(na[:400]))
+    write("ts_inputs", "tsni.seed", bytes([1, 0]) + b"".join(ni))
+    write("ts_inputs", "scan-etina.seed", bytes([2, 0]) + b"".join(na[:260]))
+    write("ts_inputs", "scan-tsni.seed", bytes([2, 0]) + b"".join(ni))
 
 
 if __name__ == "__main__":

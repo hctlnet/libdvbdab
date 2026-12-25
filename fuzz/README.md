@@ -10,7 +10,7 @@ the entry points and let the sanitizers judge.
 | `fuzz_eti_frames` | ETI frames (sync word and counter set by the harness) | FIC parser; stream processor with a DAB+, a DAB and a data subchannel |
 | `fuzz_pad` | frames `[room, 1 byte][X-PAD][F-PAD]` | PAD decoder, character sets, RadioText, UECP frame |
 | `fuzz_mot_epg` | a data subchannel, or an EHB file (first byte) | packet mode and MOT decoder, EHB parser |
-| `fuzz_ts_inputs` | TS packets (first byte: ETI-NA, TS NI, scanner) | the inputs that take a transport stream |
+| `fuzz_ts_inputs` | TS packets (first byte: ETI-NA, TS NI, scanner; second byte: options) | the inputs that take a transport stream: how ETI-NA lies in its packets, its multiframes, the frames of TS NI, and what the scanner makes of a PID |
 
 Each harness is an `LLVMFuzzerTestOneInput()`. The seeds in `seeds/` are
 synthetic (made by `make_seeds.py`, no broadcast content); the EDI seed is a
@@ -38,6 +38,11 @@ With clang the harnesses are libFuzzer programs:
     cmake -S . -B fuzz-build -DCMAKE_CXX_COMPILER=clang++ -DDVBDAB_FUZZ=ON -DDVBDAB_SANITIZE=ON
     make -C fuzz-build fuzz_edi_stream
     mkdir corpus && fuzz-build/fuzz_edi_stream -rss_limit_mb=512 -malloc_limit_mb=64 -timeout=5 corpus fuzz/seeds/edi_stream
+
+The inputs of `fuzz_ts_inputs` are long: an ETI-NA stream has 36 TS packets for
+each frame and gives audio after eleven frames, and the scanner only looks at a
+PID after 100 packets. With less than `-max_len=81920`, part of the code is
+never reached.
 
 Without clang the same build gives the standalone programs, which mutate
 without coverage feedback:

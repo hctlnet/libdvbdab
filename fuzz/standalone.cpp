@@ -153,7 +153,7 @@ void run(const Bytes& b) {
 
 int main(int argc, char** argv) {
     long runs = 0;
-    size_t max_len = 65536;
+    size_t max_len = 81920;
     std::vector<Bytes> corpus;
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "-runs=", 6)) runs = atol(argv[i] + 6);
