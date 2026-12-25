@@ -50,16 +50,17 @@ static int get_eep_bitrate(int subchsz, int protlvl) {
 }
 
 // A label of 16 bytes to UTF-8, by its character set (the same sets as
-// dynamic labels: complete EBU Latin, UCS-2, UTF-8). A set that is not
-// known is read as EBU Latin: a label with wrong letters is better than a
-// service without a name.
-static std::string dab_label_to_utf8(const char* src, size_t len, int charset) {
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(src);
+// dynamic labels: complete EBU Latin, UCS-2, UTF-8). A label in an unknown set,
+// or with bytes that do not belong to its set, is read as EBU Latin: wrong
+// letters are better than a service without a name.
+static std::string dab_label_to_utf8(const uint8_t* data, int charset) {
     std::string out;
-    if (!dabLabelToUtf8(data, len, static_cast<uint8_t>(charset), out)) {
-        out.clear();
-        dabLabelToUtf8(data, len, DAB_CHARSET_EBU_LATIN, out);
+    if (!dabLabelToUtf8(data, 16, static_cast<uint8_t>(charset), out) ||
+        out.find("\xEF\xBF\xBD") != std::string::npos) {   // U+FFFD
+        dabLabelToUtf8(data, 16, DAB_CHARSET_EBU_LATIN, out);
     }
+    // the blanks that fill it up to 16 bytes
+    out.erase(out.find_last_not_of(' ') + 1);
     return out;
 }
 
@@ -791,15 +792,7 @@ void DABParser::process_fig_1(const uint8_t* data, int len, int ext, int charset
             // FIG 1/0 - Ensemble label
             if (len < 18) return;
             ensemble_id_ = (data[0] << 8) | data[1];
-
-            char label[17] = {0};
-            std::copy(data + 2, data + 18, label);
-
-            int end = 15;
-            while (end >= 0 && (label[end] == ' ' || label[end] == 0)) {
-                label[end--] = 0;
-            }
-            ensemble_label_ = dab_label_to_utf8(label, 16, charset);
+            ensemble_label_ = dab_label_to_utf8(data + 2, charset);
 
             auto now = std::chrono::steady_clock::now();
             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count();
@@ -815,15 +808,7 @@ void DABParser::process_fig_1(const uint8_t* data, int len, int ext, int charset
             // FIG 1/1 - Programme service label
             if (len < 20) return;
             uint32_t sid = (data[0] << 8) | data[1];
-
-            char label[17] = {0};
-            std::copy(data + 2, data + 18, label);
-
-            int end = 15;
-            while (end >= 0 && (label[end] == ' ' || label[end] == 0)) {
-                label[end--] = 0;
-            }
-            service_labels_[sid] = dab_label_to_utf8(label, 16, charset);
+            service_labels_[sid] = dab_label_to_utf8(data + 2, charset);
 
             auto now = std::chrono::steady_clock::now();
             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count();

@@ -10,15 +10,21 @@ namespace dvbdab {
 
 namespace {
 
-// ETSI TS 101 756, table 19: the complete EBU Latin based repertoire, as Unicode.
-// 0x00 ends a label, 0x0A (preferred line break) and 0x0B (end of headline)
-// are shown as a space, 0x1F (preferred word break) not at all (SKIP).
-constexpr uint16_t SKIP = 0xFFFF;
+// What the sets have in common (EN 300 401, clause 7.4.5.2): a preferred line break, the
+// end of a headline, a preferred word break
+constexpr uint16_t LINE_BREAK = 0x000A;
+constexpr uint16_t HEADLINE_END = 0x000B;
+constexpr uint16_t WORD_BREAK = 0x001F;
+
+constexpr uint32_t NO_CHARACTER = 0xFFFD;   // the replacement character
+
+// ETSI TS 101 756, table 19: the complete EBU Latin based repertoire, as Unicode
+// (0x00 ends a label)
 constexpr uint16_t EBU_LATIN[256] = {
     0x0000, 0x0118, 0x012E, 0x0172, 0x0102, 0x0116, 0x010E, 0x0218,  // 0x00
-    0x021A, 0x010A, 0x0020, 0x0020, 0x0120, 0x0139, 0x017B, 0x0143,  // 0x08
+    0x021A, 0x010A, LINE_BREAK, HEADLINE_END, 0x0120, 0x0139, 0x017B, 0x0143,  // 0x08
     0x0105, 0x0119, 0x012F, 0x0173, 0x0103, 0x0117, 0x010F, 0x0219,  // 0x10
-    0x021B, 0x010B, 0x0147, 0x011A, 0x0121, 0x013A, 0x017C, SKIP,    // 0x18
+    0x021B, 0x010B, 0x0147, 0x011A, 0x0121, 0x013A, 0x017C, WORD_BREAK,  // 0x18
     0x0020, 0x0021, 0x0022, 0x0023, 0x0142, 0x0025, 0x0026, 0x0027,  // 0x20
     0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,  // 0x28
     0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,  // 0x30
@@ -91,57 +97,82 @@ void putUtf8(std::string& out, uint32_t cp) {
         out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     } else {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        }
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
 }
 
-// the next code point of a UTF-8 text; a broken sequence gives 0xFFFD
-uint32_t nextUtf8(const std::string& s, size_t& i) {
-    uint8_t c = static_cast<uint8_t>(s[i++]);
+// The next code point of a UTF-8 text. Invalid bytes give NO_CHARACTER, once for as
+// many of them as could have begun a character. cut: the text ends within this
+// character.
+uint32_t nextUtf8(const std::string& s, size_t& i, bool* cut = nullptr) {
+    const uint8_t c = static_cast<uint8_t>(s[i++]);
     if (c < 0x80) return c;
-    int more = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
-    if (more < 0) return 0xFFFD;
-    uint32_t cp = c & (0x3F >> more);
+    const int more = c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0;
+    if (!more) return NO_CHARACTER;
+    // some first bytes allow fewer values for the second one: that rules out
+    // forms longer than needed, surrogates, and anything beyond the last code
+    // point
+    uint8_t low = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80;
+    uint8_t high = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+    uint32_t cp = c & (0x3Fu >> more);
     for (int k = 0; k < more; k++) {
-        if (i >= s.size() || (static_cast<uint8_t>(s[i]) & 0xC0) != 0x80) return 0xFFFD;
-        cp = (cp << 6) | (static_cast<uint8_t>(s[i++]) & 0x3F);
+        if (i >= s.size()) {
+            if (cut) *cut = true;
+            return NO_CHARACTER;
+        }
+        const uint8_t b = static_cast<uint8_t>(s[i]);
+        if (b < low || b > high) return NO_CHARACTER;
+        cp = cp << 6 | (b & 0x3Fu);
+        i++;
+        low = 0x80;
+        high = 0xBF;
     }
     return cp;
 }
 
-bool validUtf8(const uint8_t* data, size_t len) {
-    std::string s(reinterpret_cast<const char*>(data), len);
-    for (size_t i = 0; i < s.size();)
-        if (nextUtf8(s, i) == 0xFFFD) return false;
-    return true;
-}
-
 } // namespace
 
-bool dabLabelToUtf8(const uint8_t* data, size_t len, uint8_t charset, std::string& out) {
+bool dabLabelToUtf8(const uint8_t* data, size_t len, uint8_t charset, std::string& out,
+                    std::vector<size_t>* word_breaks) {
     out.clear();
+    if (word_breaks) word_breaks->clear();
+    size_t at = 0;   // characters so far
+    const auto put = [&](uint32_t cp) {
+        const size_t position = at++;
+        if (cp == WORD_BREAK) {
+            if (word_breaks) word_breaks->push_back(position);
+            return;
+        }
+        const bool control = cp < 0x20 || (cp >= 0x7F && cp < 0xA0);
+        putUtf8(out, control ? ' ' : cp);
+    };
     switch (charset) {
     case DAB_CHARSET_EBU_LATIN:
-        for (size_t i = 0; i < len && data[i]; i++) {
-            uint16_t cp = EBU_LATIN[data[i]];
-            if (cp != SKIP) putUtf8(out, cp);
-        }
+        for (size_t i = 0; i < len && data[i]; i++) put(EBU_LATIN[data[i]]);
         return true;
     case DAB_CHARSET_UCS2_BE:
         for (size_t i = 0; i + 1 < len; i += 2) {
-            uint16_t cp = static_cast<uint16_t>(data[i] << 8 | data[i + 1]);
+            const uint16_t cp = static_cast<uint16_t>(data[i] << 8 | data[i + 1]);
             if (!cp) break;
-            if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;  // no surrogates in UCS-2
-            putUtf8(out, cp);
+            put(cp >= 0xD800 && cp < 0xE000 ? NO_CHARACTER : cp);   // no surrogates in UCS-2
         }
         return true;
     case DAB_CHARSET_UTF8: {
         size_t n = 0;
         while (n < len && data[n]) n++;
-        if (!validUtf8(data, n)) return false;
-        out.assign(reinterpret_cast<const char*>(data), n);
+        const std::string text(reinterpret_cast<const char*>(data), n);
+        for (size_t i = 0; i < n;) {
+            bool cut = false;
+            const uint32_t cp = nextUtf8(text, i, &cut);
+            if (!cut) put(cp);
+        }
         return true;
     }
     default:
@@ -153,8 +184,7 @@ std::string utf8ToDabLabel(const std::string& utf8, size_t max, uint8_t& charset
     // (codes below 0x20 are not characters of a text: the end, breaks)
     static const std::map<uint32_t, uint8_t> to_ebu = [] {
         std::map<uint32_t, uint8_t> m;
-        for (int b = 0xFF; b >= 0x20; b--)
-            if (EBU_LATIN[b] != SKIP) m[EBU_LATIN[b]] = static_cast<uint8_t>(b);
+        for (int b = 0xFF; b >= 0x20; b--) m[EBU_LATIN[b]] = static_cast<uint8_t>(b);
         return m;
     }();
     std::vector<uint32_t> cps;

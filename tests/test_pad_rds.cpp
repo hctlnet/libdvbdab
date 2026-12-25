@@ -184,8 +184,98 @@ static void test_fields() {
     }
 }
 
+// Characters that are none, and labels that are not what they say
+static void test_label_characters() {
+    std::string label;
+    std::vector<DLPlusTag> tags;
+    const auto fresh = [&](PadDecoder& pad) {
+        label.clear();
+        tags.clear();
+        pad.setDLSCallback([&](const std::string& t) { label = t; });
+        pad.setDLPlusCallback([&](const std::string&, const std::vector<DLPlusTag>& t) { tags = t; });
+    };
+    const auto command = [](const Bytes& body) {
+        Bytes dg = {0x12, static_cast<uint8_t>(body.size() - 1)};
+        dg.insert(dg.end(), body.begin(), body.end());
+        const uint16_t c = crc16_ccitt_xor(dg.data(), dg.size());
+        dg.push_back(static_cast<uint8_t>(c >> 8));
+        dg.push_back(static_cast<uint8_t>(c));
+        return dg;
+    };
+    // A headline, a line break and two word breaks. As sent: the title from 6 (with both word
+    // breaks in it, 11 characters), the artist from 18 (5).
+    const std::string sent = "Jetzt\x0B" "Nacht\x1F" "zu\x1F" "g\x0A" "-Adele";
+    for (const int charset : {0, 6, 15}) {
+        PadDecoder pad;
+        fresh(pad);
+        std::string bytes = sent;
+        if (charset == 6) {
+            bytes.clear();
+            for (char c : sent) bytes += std::string(1, '\0') + c;
+        }
+        feed_label(pad, 0, bytes, 16, static_cast<uint8_t>(charset));
+        feed(pad, command({0x05, 1, 6, 9, 4, 18, 4}));
+        const std::string set = charset == 0 ? "EBU Latin" : charset == 6 ? "UCS-2" : "UTF-8";
+        check(label == "Jetzt Nachtzug -Adele", (set + ": breaks are shown as a space, word breaks not at all").c_str());
+        check(tags.size() == 2 && tags[0].extract(label) == "Nachtzug" && tags[1].extract(label) == "Adele" &&
+                  pad.getDLPlusTags().size() == 2 && pad.getDLPlusTags()[1].start_marker == 16,
+              (set + ": and the tags, which count them, are where they belong").c_str());
+    }
+    {
+        PadDecoder pad;
+        fresh(pad);
+        feed_label(pad, 0, "A\x1F" "B");
+        feed(pad, command({0x0D, 0, 0, 0, 4, 1, 0}));
+        check(tags.size() == 1 && tags[0].content_type == DLPlusContentType::DUMMY && tags[0].item_toggle &&
+                  tags[0].item_running && tags[0].extract(label) == "A",
+              "a tag of nothing but a word break marks nothing, its item bits stay");
+    }
+    const auto utf8 = [&](const std::string& bytes) {
+        PadDecoder pad;
+        fresh(pad);
+        feed_label(pad, 0, bytes, 16, DAB_CHARSET_UTF8);
+        return label;
+    };
+    check(utf8(std::string(127, 'a') + "\xC3") == std::string(127, 'a') &&
+              utf8(std::string(60, 'b') + "\xE2\x82") == std::string(60, 'b') && utf8("c\xF0\x9F\x8E") == "c",
+          "UTF-8: a label cut within its last character has all the others");
+    check(utf8("K\xF6ln: 12 Grad") == "K\xEF\xBF\xBDln: 12 Grad", "UTF-8: a byte that is no character does not cost the label");
+    check(utf8("\xF0\x9F\x8E\xB5 \xC3\x84rzte") == "\xF0\x9F\x8E\xB5 \xC3\x84rzte", "UTF-8: characters of two and four bytes");
+    const std::string no = "\xEF\xBF\xBD";
+    check(utf8("a\xC0\x80z") == "a" + no + no + "z" && utf8("a\xED\xA0\x80z") == "a" + no + no + no + "z" &&
+              utf8("a\xF4\x90\x80\x80z") == "a" + no + no + no + no + "z" && utf8("a\xE2\x82z") == "a" + no + "z" &&
+              utf8("a\xFF" "b\x80z") == "a" + no + "b" + no + "z",
+          "UTF-8: what only looks like a character is none");
+    check(utf8("a\x09" "b\xC2\x85" "c\x7F" "d") == "a b c d", "other control characters are a space as well");
+
+    {
+        // The labels A and C with the same toggle bit; B in between, with the other one, was lost
+        PadDecoder pad;
+        fresh(pad);
+        std::vector<std::string> labels;
+        pad.setDLSCallback([&](const std::string& t) { labels.push_back(t); });
+        feed_label(pad, 0, "Queen - Bohemian Rhapsody");
+        feed(pad, command({0x05, 4, 0, 4, 1, 8, 16}));
+        check(tags.size() == 2 && tags[1].extract(labels.back()) == "Bohemian Rhapsody", "a label with tags");
+        tags.clear();
+        feed_label(pad, 0, "Traffic: A3 near Cologne blocked");
+        check(labels.size() == 2 && labels[1] == "Traffic: A3 near Cologne blocked",
+              "a new label with the toggle bit of the old one is not mixed with it");
+        check(tags.empty() && pad.getDLPlusTags().empty(), "and does not get its tags");
+        feed(pad, command({0x05, 4, 0, 4, 1, 8, 16}));
+        check(tags.size() == 2, "it has its own, even when they are the same");
+        // the same first segment, then the end: shorter, and with another text
+        feed(pad, segment(0, 0, true, 0, "Traffic: A3 near"));
+        check(labels.size() == 3 && labels[2] == "Traffic: A3 near", "a label that is the beginning of the old one");
+        feed_label(pad, 0, "Traffic: A3 near Bonn");
+        feed_label(pad, 0, "Traffic: A3 near Bonn");
+        check(labels.back() == "Traffic: A3 near Bonn" && labels.size() == 4, "one that begins as the old one did");
+    }
+}
+
 int main() {
     test_fields();
+    test_label_characters();
     {
         PadDecoder pad;
         std::vector<std::string> labels;
@@ -264,8 +354,8 @@ int main() {
         const uint8_t odd[] = {0x00};
         dabLabelToUtf8(odd, 1, DAB_CHARSET_UCS2_BE, out);
         const uint8_t cut[] = {'a', 0xE2, 0x82};
-        dabLabelToUtf8(cut, 3, DAB_CHARSET_UTF8, out);
-        check(true, "half a UCS-2 character and a cut UTF-8 sequence are survived");
+        check(out.empty() && dabLabelToUtf8(cut, 3, DAB_CHARSET_UTF8, out) && out == "a",
+              "half a UCS-2 character and a cut UTF-8 sequence are left out");
     }
     {
         check(utf8ToRds("\xC3\xA4") == "\x91", "RDS: a with diaeresis");

@@ -72,10 +72,9 @@ void PadDecoder::reset() {
     seg_last_ = -1;
     label_toggle_ = -1;
     label_text_.clear();
+    label_breaks_.clear();
     label_done_ = false;
-    tags_.clear();
-    tags_link_ = -1;
-    tags_done_ = false;
+    dropTags();
     pad_count_ = dls_count_ = dlplus_count_ = crc_errors_ = 0;
 }
 
@@ -289,6 +288,8 @@ void PadDecoder::dataGroup(const uint8_t* dg, size_t len) {
         label_toggle_ = -1;
         if (!label_text_.empty()) {
             label_text_.clear();
+            label_breaks_.clear();
+            label_tags_.clear();
             if (dls_callback_) dls_callback_(label_text_);
         }
     } else {
@@ -303,16 +304,19 @@ void PadDecoder::segment(const uint8_t* dg, size_t field_len) {
     bool first = (dg[0] & 0x40) != 0;
     bool last = (dg[0] & 0x20) != 0;
     int num = first ? 0 : (dg[1] >> 4) & 0x07;
-    if (toggle != seg_toggle_) {
+    std::vector<uint8_t> sent(dg, dg + 2 + field_len);
+    // Other content under the same toggle bit is a new label, too: the one in between was
+    // lost, or the encoder does not change the bit. Nothing of the old label belongs to
+    // it, and the tags were about the old one.
+    const bool reused = toggle == seg_toggle_ && (seg_have_ & (1u << num)) && seg_[num] != sent;
+    if (reused) dropTags();
+    if (reused || toggle != seg_toggle_) {
         seg_toggle_ = toggle;
         seg_have_ = 0;
         seg_last_ = -1;
         label_done_ = false;
     }
-    if (first) seg_charset_ = dg[1] >> 4;
-    std::vector<uint8_t> chars(dg + 2, dg + 2 + field_len);
-    if ((seg_have_ & (1u << num)) && seg_[num] != chars) label_done_ = false;  // reused toggle
-    seg_[num] = std::move(chars);
+    seg_[num] = std::move(sent);
     seg_have_ |= static_cast<uint8_t>(1u << num);
     if (last) seg_last_ = num;
     uint8_t all = static_cast<uint8_t>((1u << (seg_last_ + 1)) - 1);
@@ -322,11 +326,13 @@ void PadDecoder::segment(const uint8_t* dg, size_t field_len) {
 void PadDecoder::labelComplete() {
     label_done_ = true;
     std::vector<uint8_t> raw;
-    for (int i = 0; i <= seg_last_; i++) raw.insert(raw.end(), seg_[i].begin(), seg_[i].end());
+    for (int i = 0; i <= seg_last_; i++) raw.insert(raw.end(), seg_[i].begin() + 2, seg_[i].end());
+    const uint8_t charset = seg_[0][1] >> 4;
     std::string text;
-    if (!dabLabelToUtf8(raw.data(), raw.size(), seg_charset_, text)) {
+    std::vector<size_t> breaks;
+    if (!dabLabelToUtf8(raw.data(), raw.size(), charset, text, &breaks)) {
         if (!charset_warned_) {
-            LOG_WARN(PAD, "dynamic label in character set " << (int)seg_charset_ << ", not read");
+            LOG_WARN(PAD, "dynamic label in character set " << static_cast<int>(charset) << ", not read");
             charset_warned_ = true;
         }
         return;
@@ -336,14 +342,20 @@ void PadDecoder::labelComplete() {
     if (label_toggle_ != seg_toggle_ || text != label_text_) {
         label_toggle_ = seg_toggle_;
         label_text_ = text;
-        if (tags_link_ != label_toggle_) {
-            tags_.clear();
-            tags_link_ = -1;
-        }
+        label_breaks_ = std::move(breaks);
+        label_tags_.clear();
+        if (tags_link_ != label_toggle_) dropTags();
         tags_done_ = false;
         if (dls_callback_) dls_callback_(label_text_);
     }
     emitTags();
+}
+
+void PadDecoder::dropTags() {
+    tags_.clear();
+    tags_link_ = -1;
+    tags_done_ = false;
+    label_tags_.clear();
 }
 
 void PadDecoder::dlPlus(const uint8_t* dg, size_t field_len) {
@@ -391,8 +403,27 @@ void PadDecoder::emitTags() {
     // the tags go with the label they are linked to, once it is complete
     if (tags_done_ || tags_link_ < 0 || tags_link_ != label_toggle_ || label_text_.empty()) return;
     tags_done_ = true;
+    // The markers count the characters as they were sent. label_text_ lacks the word
+    // breaks, so a tag moves back by those before it and shrinks by those within it.
+    label_tags_.clear();
+    for (DLPlusTag t : tags_) {
+        size_t before = 0, within = 0;
+        for (size_t at : label_breaks_) {
+            if (at < t.start_marker) before++;
+            else if (at <= static_cast<size_t>(t.start_marker) + t.length_marker) within++;
+        }
+        if (t.content_type == DLPlusContentType::DUMMY || within > t.length_marker) {
+            // it marks nothing, or nothing but word breaks, and is only there for its item bits
+            t.content_type = DLPlusContentType::DUMMY;
+            t.start_marker = t.length_marker = 0;
+        } else {
+            t.start_marker = static_cast<uint8_t>(t.start_marker - before);
+            t.length_marker = static_cast<uint8_t>(t.length_marker - within);
+        }
+        label_tags_.push_back(t);
+    }
     dlplus_count_++;
-    if (dlplus_callback_) dlplus_callback_(label_text_, tags_);
+    if (dlplus_callback_) dlplus_callback_(label_text_, label_tags_);
 }
 
 const char* dlPlusContentTypeToString(DLPlusContentType type) {

@@ -309,8 +309,61 @@ struct Stream {
     }
 };
 
+// An ensemble of two services, tuned to and complete
+struct Tuned {
+    DABParser p;
+    Fic fic;
+    int n = 0;
+    uint32_t revision = 0;   // as of the last run()
+
+    Tuned() {
+        fic.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3)}))});
+        fic.config2 = fig0(2, cat({service(0x1001, 1, true), service(0x1002, 2, true)}));
+        fic.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two")};
+        run(60);
+    }
+    void run(int frames) {
+        feed(p, fic, frames, n);
+        changed = p.revision() - revision;
+        revision = p.revision();
+    }
+    uint32_t changed = 0;    // how often the ensemble changed in the last run()
+    DABService get(uint32_t sid) const {
+        const DABService* s = find(p.get_ensemble(), sid);
+        return s ? *s : DABService{};
+    }
+    // the time of the ensemble in seconds since 1970, -1 without one
+    double time() const {
+        int64_t ms = 0;
+        return p.utc_now(ms) ? static_cast<double>(ms) / 1000 : -1;
+    }
+};
+
+// Labels to their last character
+static void test_foreign_and_labels() {
+    {
+        // UCS-2: the second byte of U+0420 is that of a blank
+        Tuned t;
+        const auto ucs2 = [](const std::u16string& text) {
+            std::string b;
+            for (char16_t c : text) { b += static_cast<char>(c >> 8); b += static_cast<char>(c); }
+            while (b.size() < 16) b += std::string("\0 ", 2);
+            return b;
+        };
+        t.fic.labels = {label(0, 0x1234, std::string("Radio  Eins\0\0\0\0\0", 16)),
+                        label(1, 0x1001, ucs2(u"\u0420\u0410\u0414\u0418\u041E \u0420"), 6), label(1, 0x1002, "")};
+        t.run(20);
+        check(t.get(0x1001).label == "\xD0\xA0\xD0\x90\xD0\x94\xD0\x98\xD0\x9E \xD0\xA0",
+              "a label in UCS-2 is whole, whatever its last character is");
+        check(t.p.get_ensemble().label == "Radio  Eins" && t.get(0x1002).label.empty(),
+              "blanks and zero bytes after a label go, those in it stay");
+    }
+}
+
 int main() {
     set_log_callback([](LogLevel, const char*, const char*) {});
+
+    test_foreign_and_labels();
 
     check(dvbdab_version() == (DVBDAB_VERSION_MAJOR << 16 | DVBDAB_VERSION_MINOR << 8 | DVBDAB_VERSION_PATCH) &&
               std::string(dvbdab_version_string()) == std::to_string(DVBDAB_VERSION_MAJOR) + "." +
