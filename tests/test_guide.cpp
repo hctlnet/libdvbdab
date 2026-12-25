@@ -1,9 +1,12 @@
 // Tests for the programme guide: the programme information files of ETSI TS 102
-// 371 - which services they are for, their times and texts. Synthetic data, no
-// capture needed.
+// 371 - which services they are for, their times and texts -, and the whole way
+// from the packets of a data subchannel or the X-PAD of an audio service to the
+// EIT. Synthetic data, no capture needed.
 
+#include <dvbdab/dvbdab_c.h>
 #include "../src/output/dab_stream_processor.hpp"
 #include "../src/parsers/ehb_parser.hpp"
+#include "support/eit_reader.hpp"
 #include "support/guide_files.hpp"
 #include "support/mot_streams.hpp"
 #include <algorithm>
@@ -328,13 +331,239 @@ static void testObjects() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// From the ensemble to the EIT
+// ---------------------------------------------------------------------------
+
+// An image with four letters by which it is found again
+static Bytes png(const std::string& mark) {
+    Bytes b = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 128, 0, 0, 0, 128, 8, 2, 0, 0, 0};
+    b.resize(200, 0x33);
+    std::copy(mark.begin(), mark.end(), b.begin() + 60);
+    return b;
+}
+
+// An ensemble as TS NI, and the streamer that reads it
+class Broadcast {
+public:
+    Ensemble ensemble{EID, "Test Ensemble", {}, {{0x04, 0x09, 0x00, ECC, 0x01}}};   // (with its country)
+    PacketSender data;                  // what its data subchannel sends
+    EitReader eit;
+    std::vector<std::pair<uint16_t, std::string>> logos;   // the service and the mark of the image
+
+    static constexpr int DATA = 40;     // the data subchannel
+
+    Broadcast() {
+        dvbdab_streamer_config_t config{};
+        config.format = DVBDAB_FORMAT_TSNI;
+        config.pid = packer_.pid;
+        streamer_ = dvbdab_streamer_create(&config);
+        dvbdab_streamer_set_output(streamer_, [](void* self, const uint8_t* ts, size_t len) { static_cast<Broadcast*>(self)->output(ts, len); }, this);
+        dvbdab_streamer_set_logo_callback(streamer_, [](void* self, const dvbdab_logo_t* l) {
+            static_cast<Broadcast*>(self)->logos.emplace_back(l->sid, std::string(reinterpret_cast<const char*>(l->data) + 60, 4));
+        }, this);
+        dvbdab_streamer_start_all(streamer_);
+    }
+    ~Broadcast() { dvbdab_streamer_destroy(streamer_); }
+    Broadcast(const Broadcast&) = delete;
+    Broadcast& operator=(const Broadcast&) = delete;
+
+    void addAudio(uint16_t sid, int subchannel) {
+        ensemble.services.push_back({sid, "Service " + std::to_string(subchannel), subchannel, 32, false});
+    }
+    void addData(int subchannel = DATA) { ensemble.services.push_back({0, "", subchannel, 48, false, true}); }
+
+    // (what is sent in the first second is lost: the services are not known yet)
+    void run(double seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * 1000 / 24); i++) {
+            const Bytes frame = etiFrame(ensemble, frame_++, [this](const Service& s) {
+                const size_t size = static_cast<size_t>(s.kbps) * 3;
+                if (s.packets) return s.subchannel == DATA ? data.frame(size) : packetsOfNobody(size);
+                return mpegFrame(size, s.subchannel);
+            });
+            for (const auto& p : packer_.pack(frame)) dvbdab_streamer_feed(streamer_, p.data(), p.size());
+        }
+    }
+
+    // Puts data groups into the X-PAD of an audio subchannel, with this application type
+    // (and the next one for their continuation)
+    void sendXpad(int subchannel, uint8_t type, const std::vector<Bytes>& groups) {
+        for (const auto& g : groups) {
+            for (size_t at = 0; at < g.size(); at += 48) {
+                Bytes field;
+                if (at == 0) {
+                    field = {0x01, static_cast<uint8_t>(7 << 5 | type), 0x00};   // the length indicator, 48 bytes of the group, the end of the list
+                    Bytes length;
+                    appendNumber(length, g.size(), 2);
+                    appendCrc(length, 0);
+                    append(field, length);
+                } else {
+                    field = {static_cast<uint8_t>(7 << 5 | (type + 1)), 0x00};
+                }
+                const size_t list = field.size(), end = std::min(at + 48, g.size());
+                field.insert(field.end(), g.begin() + static_cast<std::ptrdiff_t>(at), g.begin() + static_cast<std::ptrdiff_t>(end));
+                field.resize(list + 48, 0);
+                xpad_[subchannel].push_back(field);
+            }
+        }
+    }
+
+    // Whether this image was a slide of a service: they go out in its RDS
+    bool showed(const std::string& mark) const { return std::search(rds_.begin(), rds_.end(), mark.begin(), mark.end()) != rds_.end(); }
+
+private:
+    void output(const uint8_t* ts, size_t len) {
+        eit.feed(ts, len);
+        for (size_t at = 0; at + 188 <= len; at += 188) {
+            const uint8_t* p = ts + at;
+            const size_t payload = p[3] & 0x20 ? 5u + p[4] : 4u;
+            if ((p[1] & 0x1F) == 0x11 && payload < 188) rds_.insert(rds_.end(), p + payload, p + 188);
+        }
+    }
+
+    static Bytes packetsOfNobody(size_t size) {
+        Bytes b;
+        while (b.size() < size) append(b, packet(0, 0, true, true, {}));
+        return b;
+    }
+
+    // A frame of MPEG-1 Layer II with 32 kbit/s (48 kHz, mono): the X-PAD is written from
+    // back to front, in front of a checksum of two bytes and the two bytes of the F-PAD
+    Bytes mpegFrame(size_t size, int subchannel) {
+        Bytes f(size, 0x11);
+        f[0] = 0xFF;
+        f[1] = 0xFD;
+        f[2] = 0x14;
+        f[3] = 0xC0;
+        f[size - 2] = f[size - 1] = 0x00;
+        auto& queue = xpad_[subchannel];
+        if (queue.empty()) return f;
+        std::copy(queue.front().rbegin(), queue.front().rend(), f.end() - 4 - static_cast<std::ptrdiff_t>(queue.front().size()));
+        f[size - 2] = 0x20;   // an X-PAD of variable size
+        f[size - 1] = 0x02;   // with a list of its contents
+        queue.pop_front();
+        return f;
+    }
+
+    dvbdab_streamer_t* streamer_;
+    TsniPacker packer_;
+    int frame_{0};
+    std::map<int, std::deque<Bytes>> xpad_;
+    Bytes rds_;
+};
+
+static void testEit() {
+    // Full hours around now: the EIT leaves out what was over long ago
+    const time_t now = time(nullptr) / HOUR * HOUR;
+    const auto clock = [&](int hours) {
+        char s[16];
+        const time_t t = now + hours * HOUR;
+        struct tm tm;
+        gmtime_r(&t, &tm);
+        std::strftime(s, sizeof(s), "%H:%M", &tm);
+        return std::string(s);
+    };
+    struct Entry {
+        int start, hours;
+        const char* title;
+    };
+    // A file for one service about the hours from ... until
+    const auto day = [&](uint16_t tid, uint16_t sid, int from, int until, const std::vector<Entry>& entries) {
+        Bytes programmes;
+        for (const auto& e : entries) append(programmes, programme(1, e.title, now + e.start * HOUR, static_cast<unsigned>(e.hours * HOUR)));
+        return MotFile{tid, 7, 1, "f" + std::to_string(tid), guideFile({schedule(scope(now + from * HOUR, now + until * HOUR, {id(sid)}), {programmes})}), {}};
+    };
+    const auto say = [&](const std::vector<Entry>& entries) {
+        std::string out;
+        for (const auto& e : entries) out += (out.empty() ? "" : ", ") + clock(e.start) + " " + e.title;
+        return out;
+    };
+
+    {
+        const std::vector<Entry> one = {{0, 1, "News"}, {1, 1, "Concert"}, {2, 1, "Play"}, {3, 1, "Night"}}, tomorrow = {{4, 2, "Morning"}, {6, 1, "Noon"}},
+                                 two = {{0, 4, "Music"}};
+        Broadcast b;
+        b.addAudio(0x1001, 1);
+        b.addAudio(0x1002, 2);
+        b.addData();
+        b.run(2);
+        b.data.carousel(3, 1, {day(1, 0x1001, 0, 4, one), day(2, 0x1001, 4, 8, tomorrow), day(3, 0x1002, 0, 4, two)});
+        b.run(14);
+        std::vector<Entry> all = one;
+        all.insert(all.end(), tomorrow.begin(), tomorrow.end());
+        check(b.eit.text(0x1001) == say(all) && b.eit.text(0x1002) == say(two) && b.eit.wrong == 0, "the programme guide of a data subchannel is in the EIT");
+
+        // The concert begins an hour later, and the play is cancelled
+        const std::vector<Entry> moved = {{0, 2, "News"}, {2, 1, "Concert"}, {3, 1, "Night"}};
+        b.data.carousel(3, 2, {day(4, 0x1001, 0, 4, moved), day(2, 0x1001, 4, 8, tomorrow), day(3, 0x1002, 0, 4, two)});
+        b.run(14);
+        all = moved;
+        all.insert(all.end(), tomorrow.begin(), tomorrow.end());
+        check(b.eit.text(0x1001) == say(all) && b.eit.text(0x1002) == say(two), "a programme that is moved is there once, a cancelled one is gone, the next day stays");
+        const auto& news = b.eit.schedules[0x1001];
+        check(!news.empty() && news.begin()->second.duration == 2 * HOUR, "with its new duration");
+
+        // Nothing is on tomorrow
+        b.data.carousel(3, 3, {day(4, 0x1001, 0, 4, moved), day(5, 0x1001, 4, 8, {}), day(3, 0x1002, 0, 4, two)});
+        b.run(14);
+        check(b.eit.text(0x1001) == say(moved), "a day without programmes empties that day");
+    }
+
+    {
+        // The same file for a service id of another country: this ensemble's own one is not touched
+        const std::vector<Entry> one = {{0, 1, "News"}};
+        const Bytes foreign = guideFile({schedule(scope(now, now + 4 * HOUR, {serviceId(0xE4, 0x4321, 0x1001)}), {programme(1, "Foreign", now, 3600)})});
+        Broadcast b;
+        b.addAudio(0x1001, 1);
+        b.addData();
+        b.run(2);
+        b.data.carousel(3, 1, {day(1, 0x1001, 0, 4, one), {2, 7, 1, "foreign", foreign, {}}});
+        b.run(14);
+        check(b.eit.text(0x1001) == say(one), "the guide of a service with the same id in another country is left out");
+    }
+
+    // A guide in the X-PAD of an audio service: FIG 0/13 names the application type
+    for (uint8_t type : {8}) {
+        const std::vector<Entry> one = {{0, 1, "News"}, {1, 1, "Concert"}};
+        const Bytes information = item(0x03, item(0x26, cat({item(0x80, {ECC, EID >> 8, EID & 0xFF}),
+                                                             item(0x28, cat({bearer(id(0x1001)), logo("logo.png", 2, 128, 128)}))})));
+        const std::vector<MotFile> files = {day(1, 0x1001, 0, 4, one), {2, 7, 0, "si", information, {}}, {3, 2, 3, "logo.png", png("LOGO"), {}}};
+        const auto groups = [&] {
+            std::vector<Bytes> g = motSegments(MOT_DIRECTORY, 1, motDirectory(files));
+            for (const auto& f : files) {
+                for (auto& s : motSegments(MOT_BODY, f.id, f.body)) g.push_back(std::move(s));
+            }
+            return g;
+        }();
+        Broadcast b;
+        b.addAudio(0x1001, 1);
+        b.ensemble.figs.push_back({0x08, 0x0D, 0x10, 0x01, 0x01, 0x00, 0xE2, type, 0x3C});
+        b.run(2);
+        b.sendXpad(1, type, groups);
+        b.run(14);
+        check(b.eit.text(0x1001) == say(one) && b.logos == std::vector<std::pair<uint16_t, std::string>>{{0x1001, "LOGO"}} && !b.showed("LOGO"),
+              "the guide and the logo in the X-PAD of a service, application type " + std::to_string(type));
+
+        // The service stops that. On type 12 the slideshow comes back.
+        b.ensemble.figs.back() = {0x08, 0x0D, 0x10, 0x01, 0x01, 0x00, 0x42, 12, 0x3C};
+        b.run(2);
+        const MotFile slide{9, 2, 3, "slide.png", png("SHOW"), {}};
+        b.sendXpad(1, 12, motSegments(MOT_HEADER, slide.id, motHeader(slide)));
+        b.sendXpad(1, 12, motSegments(MOT_BODY, slide.id, slide.body));
+        b.run(2);
+        check(b.showed("SHOW") && b.logos.size() == 1, "and a slideshow after it is one");
+    }
+}
+
 int main() {
+    dvbdab_set_log_level(DVBDAB_LOG_ERROR);
     testStandard();
     testServices();
     testTimes();
     testTexts();
     testDamaged();
     testObjects();
+    testEit();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

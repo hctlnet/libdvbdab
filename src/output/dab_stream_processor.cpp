@@ -20,6 +20,8 @@ EpgSchedule DabStreamProcessor::convertSchedule(const ServiceSchedule& schedule)
     epg_schedule.service_name = schedule.service_name;
     epg_schedule.last_update = time(nullptr);
     epg_schedule.language = schedule.language;
+    epg_schedule.scope_start = schedule.scope_start;
+    epg_schedule.scope_end = schedule.scope_end;
 
     for (const auto& event : schedule.events) {
         EpgProgramme prog;
@@ -27,7 +29,8 @@ EpgSchedule DabStreamProcessor::convertSchedule(const ServiceSchedule& schedule)
         prog.name = event.title;
         prog.description = event.description;
         prog.start_time = event.start_time;
-        prog.duration_seconds = event.duration_seconds;
+        prog.duration_seconds = static_cast<int>(event.duration_seconds);
+        prog.open_end = event.duration_seconds >= EpgEvent::OPEN_END;
         epg_schedule.programmes.push_back(prog);
     }
     return epg_schedule;

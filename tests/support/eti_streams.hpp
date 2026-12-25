@@ -32,12 +32,14 @@ struct Service {
     int subchannel;
     int kbps;          // a multiple of 8, protected with EEP 3-A
     bool dabplus;
+    bool packets = false;   // no service but a data subchannel: the FIC only says where it is
 };
 
 struct Ensemble {
     unsigned eid;
     std::string label;
     std::vector<Service> services;
+    std::vector<Bytes> figs{};   // more FIGs for the FIC
 };
 
 inline Bytes fib(Bytes figs) {
@@ -73,10 +75,12 @@ inline Bytes fic(const Ensemble& e, int n) {
         const unsigned size = static_cast<unsigned>(s.kbps) / 8 * 6;
         const uint8_t id = static_cast<uint8_t>(s.subchannel << 2);
         add({0x05, 0x01, static_cast<uint8_t>(id | address >> 8), lo(address), static_cast<uint8_t>(0x88 | size >> 8), lo(size)});
+        address += size;
+        if (s.packets) continue;
         add({0x06, 0x02, hi(s.sid), lo(s.sid), 0x01, static_cast<uint8_t>(s.dabplus ? 0x3F : 0x00), static_cast<uint8_t>(id | 0x02)});
         labels.push_back(label(1, s.sid, s.label));
-        address += size;
     }
+    for (const auto& f : e.figs) add(f);
 
     const size_t turn = static_cast<size_t>(n);
     Bytes out = fib(config[2 * turn % config.size()]);

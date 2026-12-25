@@ -102,7 +102,7 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 
 - **MPEG-TS Output**
   - Custom TS muxer (no FFmpeg dependency)
-  - DVB SI: PAT, PMT, SDT, EIT schedule (from EHB) and EIT
+  - DVB SI: PAT, PMT, SDT, EIT schedule (from the programme guide) and EIT
     present/following (the programme of the schedule that is on by the time
     of the ensemble, and the next one), TDT. The SDT says for each service
     which EIT it has.
@@ -192,9 +192,16 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     of RDS (IEC 62106-2 annex D).
 
 - **EPG Support**
-  - The programme information files of the binary SPI/EPG (ETSI TS 102 371,
-    `.EHB` in a MOT carousel): schedules with title, description, and the
-    language they are in
+  - The programme information files of the binary SPI/EPG (ETSI TS 102 371)
+    in a MOT carousel: schedules with title, description, and the language
+    they are in. The content type of the MOT object tells what a file is, and
+    its schedules and its MOT header tell which services it is for. Up to 2.13
+    all of this was taken from the file names, which broadcasters are free to
+    choose.
+  - A file replaces everything the guide had for its services in the period it
+    covers: a programme that was moved or cancelled is gone as soon as the new
+    file is there. A programme that is broadcast several times appears at each
+    of these times (2.14 on).
   - Station logos: the service information file of the guide names the
     images of the carousel that are logos of the services (several sizes
     per service, PNG or JPEG); a callback gets each of them, see

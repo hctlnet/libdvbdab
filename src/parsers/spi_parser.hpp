@@ -23,6 +23,7 @@ struct EpgProgramme {
     time_t start_time = 0;          // UTC start time
     time_t end_time = 0;            // UTC end time (0 if duration-based)
     int duration_seconds = 0;       // Duration in seconds
+    bool open_end = false;          // The guide only says that it is very long: it goes on until the next one begins
 
     // Optional metadata
     std::string genre;              // Genre/category
@@ -49,6 +50,12 @@ struct EpgSchedule {
     std::vector<EpgProgramme> programmes;
     time_t last_update = 0;         // When this schedule was last updated
     std::string language;           // Language of its texts (ISO 639, two or three letters); empty: not said
+
+    // The period it is for, 0 = not given (then it is that of its programmes).
+    // The schedule is complete for this period: whatever only an earlier one
+    // had there is cancelled.
+    time_t scope_start = 0;
+    time_t scope_end = 0;
 };
 
 // Callback for parsed EPG schedules

@@ -2,6 +2,7 @@
 #include "rds_uecp.hpp"
 #include "../dab_tables.hpp"
 #include <algorithm>
+#include <ctime>
 #include <iterator>
 
 namespace dvbdab {
@@ -427,94 +428,82 @@ void TsMuxer::outputSdt() {
     }
 }
 
-// Helper to build one EIT p/f section
 void TsMuxer::updateSchedule(uint16_t service_id, const EpgSchedule& schedule) {
-    if (schedule.programmes.empty()) return;
+    // A guide may also be about services of other ensembles
+    if (!sid_to_index_.count(service_id)) return;
 
-    // The service id comes from a file name in the stream: only so many
-    // schedules are kept (the ones of services this TS has go out)
-    if (service_schedules_.size() >= MAX_SCHEDULES && !service_schedules_.count(service_id)) {
-        return;
+    // The period the schedule is for. If it does not name one, that is the period of its
+    // programmes.
+    time_t from = schedule.scope_start, until = schedule.scope_end;
+    if (!from || until <= from) {
+        time_t first = 0, last = 0;
+        for (const auto& p : schedule.programmes) {
+            if (p.start_time <= 0) continue;
+            if (!first || p.start_time < first) first = p.start_time;
+            last = std::max<time_t>(last, p.start_time + (p.open_end ? 1 : std::max(p.duration_seconds, 1)));
+        }
+        if (!from) from = first;
+        if (until <= from) until = last;
     }
 
-    // Merge programmes into existing schedule (EHB sends partial schedules)
-    auto& existing = service_schedules_[service_id];
-    existing.service_id = schedule.service_id;
-    existing.service_name = schedule.service_name;
-    existing.last_update = schedule.last_update;
+    // The schedule is complete for this period, so everything that is there now goes: a
+    // programme that was moved or cancelled is simply missing from it. The texts are
+    // kept as far as the EIT has room for them. (By start time, because only one
+    // programme can begin at a time.)
+    EpgSchedule& held = service_schedules_[service_id];
+    held.service_id = service_id;
+    std::map<time_t, EpgProgramme> list;
+    for (const auto& p : held.programmes) {
+        if (p.start_time < from || p.start_time >= until) list.emplace(p.start_time, p);
+    }
+    constexpr int LONGEST = 99 * 3600 + 59 * 60 + 59;   // the EIT has two digits for the hours
+    for (const auto& p : schedule.programmes) {
+        if (p.start_time <= 0) continue;
+        EpgProgramme kept;
+        kept.name = eitText(p.name);
+        kept.description = eitText(p.description);
+        kept.start_time = p.start_time;
+        kept.duration_seconds = std::clamp(p.duration_seconds, 0, LONGEST);
+        kept.open_end = p.open_end;
+        list[p.start_time] = std::move(kept);
+    }
+
+    // A programme that the guide only calls very long ends where the next one begins
+    for (auto it = list.begin(); it != list.end(); ++it) {
+        if (!it->second.open_end) continue;
+        constexpr time_t DAY = 86400;
+        const auto next = std::next(it);
+        it->second.duration_seconds = static_cast<int>(next == list.end() ? DAY : std::min(DAY, next->first - it->first));
+    }
+
+    // Programmes that are over are dropped, or the schedule (and the EIT, which is
+    // sent every few seconds) would grow as long as the stream runs. This goes by
+    // the system clock only if the schedule is a current one, not when a recording
+    // of last year is played. If there are still too many, those furthest in the
+    // future go, or the oldest ones of a recording.
+    const time_t past = time(nullptr) - SCHEDULE_PAST_SECONDS;
+    const bool of_now = !list.empty() && list.rbegin()->first > past;
+    while (of_now && list.begin()->first + list.begin()->second.duration_seconds < past) list.erase(list.begin());
+    while (list.size() > MAX_PROGRAMMES) list.erase(of_now ? std::prev(list.end()) : list.begin());
+
+    // The table only gets a new version if its contents have changed. That version
+    // begins with the next round of the EIT
+    std::vector<EpgProgramme> programmes;
+    programmes.reserve(list.size());
+    for (auto& [start, p] : list) programmes.push_back(std::move(p));
+    bool changed = !std::equal(programmes.begin(), programmes.end(), held.programmes.begin(), held.programmes.end(),
+                               [](const EpgProgramme& a, const EpgProgramme& b) {
+                                   return a.start_time == b.start_time && a.duration_seconds == b.duration_seconds &&
+                                          a.name == b.name && a.description == b.description;
+                               });
+    held.programmes = std::move(programmes);
     // the language its texts are in, when the guide says it
-    if (!schedule.language.empty() && existing.language != schedule.language) {
-        existing.language = schedule.language;
+    if (!schedule.language.empty() && held.language != schedule.language) {
+        held.language = schedule.language;
+        changed = true;
+    }
+    if (changed) {
         schedule_changed_[service_id] = true;
-    }
-
-    // Add new programmes; one with the start time of one that is there
-    // replaces it when it says something else (a corrected title or
-    // duration). A duration of 86400 is the "all day" placeholder that is
-    // cut to the next start below: not a change.
-    for (const auto& prog : schedule.programmes) {
-        bool found = false;
-        for (auto& existing_prog : existing.programmes) {
-            if (existing_prog.start_time == prog.start_time) {
-                found = true;
-                if (existing_prog.name != prog.name || existing_prog.description != prog.description ||
-                    (prog.duration_seconds != 86400 && existing_prog.duration_seconds != prog.duration_seconds)) {
-                    existing_prog = prog;
-                    schedule_changed_[service_id] = true;
-                }
-                break;
-            }
-        }
-        if (!found) {
-            existing.programmes.push_back(prog);
-            // Mark that this service has pending changes
-            schedule_changed_[service_id] = true;
-        }
-    }
-
-    // Sort by start_time for proper EPG ordering and duration adjustment
-    std::sort(existing.programmes.begin(), existing.programmes.end(),
-        [](const EpgProgramme& a, const EpgProgramme& b) {
-            return a.start_time < b.start_time;
-        });
-
-    // What is over goes, or the schedule (and the EIT sent every few seconds)
-    // grows as long as the stream runs. By the clock only when the schedule
-    // is of now (not when a recording of last year is played); the oldest
-    // when there are too many all the same.
-    auto& progs = existing.programmes;
-    size_t drop = 0;
-    time_t now = time(nullptr);
-    if (!progs.empty() && progs.back().start_time > now - SCHEDULE_PAST_SECONDS) {
-        while (drop < progs.size() &&
-               progs[drop].start_time + progs[drop].duration_seconds < now - SCHEDULE_PAST_SECONDS) {
-            drop++;
-        }
-    }
-    if (progs.size() - drop > MAX_PROGRAMMES) {
-        drop = progs.size() - MAX_PROGRAMMES;
-    }
-    if (drop) {
-        progs.erase(progs.begin(), progs.begin() + drop);
-        schedule_changed_[service_id] = true;
-    }
-
-    // Adjust "all day" placeholder durations (86400 = 24 hours, mapped from DAB EPG max ~18:12)
-    // to end at the start of the next event
-    for (size_t i = 0; i < existing.programmes.size(); i++) {
-        auto& prog = existing.programmes[i];
-        if (prog.duration_seconds == 86400 && i + 1 < existing.programmes.size()) {
-            // There's a next event - adjust duration to end at its start
-            time_t next_start = existing.programmes[i + 1].start_time;
-            if (next_start > prog.start_time) {
-                prog.duration_seconds = static_cast<int>(next_start - prog.start_time);
-                schedule_changed_[service_id] = true;
-            }
-        }
-    }
-
-    // Mark that we have pending changes - will be applied at next carousel cycle
-    if (schedule_changed_[service_id]) {
         eit_carousel_pending_ = true;
     }
 }

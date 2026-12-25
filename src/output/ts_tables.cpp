@@ -24,11 +24,9 @@ static void appendDvbString(std::vector<uint8_t>& section, const std::string& te
     for (size_t i = 0; i < n; i++) section.push_back(static_cast<uint8_t>(text[i]));
 }
 
-/* The first bytes of a UTF-8 text, at most max_bytes and no character cut */
-static std::string utf8Prefix(const std::string& text, size_t max_bytes)
-{
-    if (text.size() <= max_bytes) return text;
-    size_t n = max_bytes;
+std::string eitText(const std::string& text) {
+    if (text.size() <= EIT_TEXT_MAX) return text;
+    size_t n = EIT_TEXT_MAX;
     while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) n--;
     return text.substr(0, n);
 }
@@ -367,8 +365,8 @@ std::vector<uint8_t> buildEitScheduleSection(uint16_t service_id, uint16_t tsid,
         section.push_back(toBcd(dur_secs));
 
         // Prepare short_event_descriptor
-        std::string name = utf8Prefix(prog->name, 120);
-        std::string desc = utf8Prefix(prog->description, 120);
+        std::string name = eitText(prog->name);
+        std::string desc = eitText(prog->description);
 
         // descriptors_loop_length placeholder
         size_t desc_len_pos = section.size();
@@ -435,20 +433,23 @@ std::vector<std::vector<uint8_t>> buildEitScheduleSections(uint16_t service_id, 
                                                            const std::vector<EpgProgramme>& programmes,
                                                            const std::string& language, uint8_t content) {
     constexpr size_t MAX_SECTION_PAYLOAD = 4000;
+    constexpr size_t MAX_SECTIONS = 256;   // section_number has 8 bits
     const std::string lang = language.size() == 3 ? language : "und";
 
-    // Pack events into packed
+    // Which events go into which section
     std::vector<std::vector<const EpgProgramme*>> packed;
     std::vector<const EpgProgramme*> current_section;
     size_t current_size = 14;  // EIT section header size
 
     for (const auto& prog : programmes) {
-        size_t event_size = 12 + 10 + prog.name.size() + prog.description.size() + (content ? 4 : 0);
+        size_t event_size = 12 + 10 + std::min(prog.name.size(), EIT_TEXT_MAX) +
+                            std::min(prog.description.size(), EIT_TEXT_MAX) + (content ? 4 : 0);
 
         if (current_size + event_size > MAX_SECTION_PAYLOAD && !current_section.empty()) {
             packed.push_back(std::move(current_section));
             current_section.clear();
             current_size = 14;
+            if (packed.size() == MAX_SECTIONS) break;
         }
 
         current_section.push_back(&prog);

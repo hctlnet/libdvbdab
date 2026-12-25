@@ -26,6 +26,7 @@ static void check(bool ok, const std::string& what) {
 
 using Bytes = std::vector<uint8_t>;
 constexpr int64_t SECOND = 90000;
+constexpr time_t HOUR = 3600;
 
 static TsService service(uint16_t sid, uint8_t subchannel) {
     TsService s{};
@@ -97,6 +98,140 @@ private:
         if (pid == 0) programs[pid] = static_cast<size_t>(((section[1] & 0x0F) << 8 | section[2]) - 9) / 4;
     }
 };
+
+// ---------------------------------------------------------------------------
+// The programme guide
+// ---------------------------------------------------------------------------
+
+struct Entry {
+    int minute;         // from the hour the test begins with
+    int minutes;        // 0: only known to be long
+    const char* title;
+};
+
+static void testSchedule() {
+    const time_t base = time(nullptr) / HOUR * HOUR;
+    const auto schedule = [&](const std::vector<Entry>& entries, int from = 0, int until = 0) {
+        EpgSchedule s;
+        if (until) {
+            s.scope_start = base + from * 60;
+            s.scope_end = base + until * 60;
+        }
+        for (const auto& e : entries) {
+            EpgProgramme p;
+            p.name = e.title;
+            p.start_time = base + e.minute * 60;
+            p.duration_seconds = e.minutes ? e.minutes * 60 : 86400;
+            p.open_end = !e.minutes;
+            s.programmes.push_back(p);
+        }
+        return s;
+    };
+    // What the EIT has now: "0+60 News, 60+30 Concert" - the minute, how long, the title
+    const auto now_on = [&](Mux& m, uint16_t sid = 1) {
+        m.eit.schedules.clear();
+        m.run(11 * SECOND);
+        std::string out;
+        for (const auto& [start, e] : m.eit.schedules[sid]) {
+            out += (out.empty() ? "" : ", ") + std::to_string((start - base) / 60) + "+" + std::to_string(e.duration / 60) + " " + e.title;
+        }
+        return out;
+    };
+    const std::vector<Entry> evening = {{0, 60, "News"}, {60, 60, "Concert"}, {120, 60, "Play"}, {180, 60, "Night"}};
+    const std::string evening_text = "0+60 News, 60+60 Concert, 120+60 Play, 180+60 Night";
+
+    Mux m;
+    m.ts.addService(service(1, 1));
+    m.ts.addService(service(2, 2));
+    m.ts.updateSchedule(1, schedule(evening));
+    check(now_on(m) == evening_text, "a schedule in the EIT");
+
+    m.ts.updateSchedule(1, schedule({{60, 90, "Long concert"}, {150, 30, "Short play"}}, 60, 180));
+    check(now_on(m) == "0+60 News, 60+90 Long concert, 150+30 Short play, 180+60 Night", "one for a part of that time replaces what begins in it");
+    m.ts.updateSchedule(1, schedule({{60, 60, "Concert"}, {120, 60, "Play"}}));
+    check(now_on(m) == evening_text, "without a time of its own, that is from its first programme to the end of the last one");
+    m.ts.updateSchedule(1, schedule({{120, 30, "Half a play"}}, 60, 180));
+    check(now_on(m) == "0+60 News, 120+30 Half a play, 180+60 Night", "there may be nothing in between");
+    m.ts.updateSchedule(1, schedule({}, 60, 180));
+    check(now_on(m) == "0+60 News, 180+60 Night", "a schedule without programmes cancels those of its time");
+    m.ts.updateSchedule(1, schedule({}));
+    check(now_on(m) == "0+60 News, 180+60 Night", "and one without a time says nothing");
+    {
+        EpgSchedule open = schedule({{60, 60, "Concert"}});   // (only the beginning is said)
+        open.scope_start = base;
+        m.ts.updateSchedule(1, open);
+        check(now_on(m) == "60+60 Concert, 180+60 Night", "with only a beginning it is about the time until the end of its last programme");
+    }
+    {
+        // Two versions of the table are only different when they say something else
+        m.ts.updateSchedule(1, schedule(evening, 0, 240));
+        now_on(m);
+        const int sdt = m.version[0x11], before = m.eit.version(1);
+        for (int i = 0; i < 5; i++) m.ts.updateSchedule(1, schedule(evening, 0, 240));
+        now_on(m);
+        const bool same = m.eit.version(1) == before && m.version[0x11] == sdt;
+        m.ts.updateSchedule(1, schedule({{180, 61, "Night"}}, 180, 240));
+        check(same && now_on(m) == "0+60 News, 60+60 Concert, 120+60 Play, 180+61 Night" && m.eit.version(1) == ((before + 1) & 0x1F),
+              "the same schedule again is no new version, one with a longer programme is");
+    }
+    {
+        // What the guide only says to be very long
+        m.ts.updateSchedule(1, schedule({{0, 60, "News"}, {60, 0, "Night"}}, 0, 24 * 60));
+        const bool a_day = now_on(m) == "0+60 News, 60+1440 Night";
+        m.ts.updateSchedule(1, schedule({{8 * 60, 60, "Morning"}}, 8 * 60, 10 * 60));
+        const bool shorter = now_on(m) == "0+60 News, 60+420 Night, 480+60 Morning";
+        m.ts.updateSchedule(1, schedule({}, 8 * 60, 10 * 60));
+        check(a_day && shorter && now_on(m) == "0+60 News, 60+1440 Night", "a programme with an open end lasts until the next one, a day at most");
+    }
+    {
+        // What makes no sense
+        EpgSchedule odd = schedule({{0, 60, "News"}, {0, 30, "Twice"}, {60, 60, "Concert"}, {120, -1, "Backwards"}, {180, 60000, "For ever"}, {240, 60, "Never"}}, 0, 24 * 60);
+        odd.programmes.back().start_time = 0;
+        m.ts.updateSchedule(1, odd);
+        check(now_on(m) == "0+30 Twice, 60+60 Concert, 120+0 Backwards, 180+5999 For ever", "odd times do no harm");
+    }
+    {
+        // All gone: the SDT says that there is no guide
+        const int sdt = m.version[0x11];
+        m.ts.updateSchedule(1, schedule({}, 0, 24 * 60));
+        const bool empty = now_on(m).empty();
+        const int without = m.version[0x11];
+        m.ts.updateSchedule(1, schedule(evening));
+        check(empty && without == ((sdt + 1) & 0x1F) && now_on(m) == evening_text && m.version[0x11] == ((without + 1) & 0x1F),
+              "a guide that becomes empty is not sent, and the SDT says so");
+    }
+    {
+        // Services come and go
+        m.ts.updateSchedule(3, schedule(evening));
+        m.ts.addService(service(3, 3));
+        const bool none = now_on(m, 3).empty();
+        m.ts.updateSchedule(3, schedule(evening));
+        const bool there = now_on(m, 3) == evening_text;
+        m.ts.removeService(3);
+        const bool gone = now_on(m, 3).empty();
+        m.ts.addService(service(3, 4));
+        check(none && there && gone && now_on(m, 3).empty() && now_on(m) == evening_text, "a service does not get the guide that was sent before it was there");
+    }
+    {
+        // Much of it, in long texts
+        EpgSchedule large;
+        for (int i = 0; i < 1500; i++) {
+            EpgProgramme p;
+            for (int k = 0; k < 60; k++) p.name += "\xE2\x82\xAC";   // (a character of three bytes)
+            p.description = "x" + p.name;
+            p.start_time = base + i * 60;
+            p.duration_seconds = 60;
+            large.programmes.push_back(p);
+        }
+        m.ts.updateSchedule(2, large);
+        now_on(m, 2);
+        const auto& got = m.eit.schedules[2];
+        bool right = got.size() == 1024;
+        for (const auto& [start, e] : got) right = right && e.title.size() == 120 && e.description.size() == 118;
+        check(right && m.eit.largest_section <= 4096 && m.eit.largest_section > 3800 && m.eit.wrong == 0,
+              "1024 programmes with the longest texts, in sections of 4096 bytes at most");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The clock
@@ -246,6 +381,7 @@ static void testShared() {
 }
 
 int main() {
+    testSchedule();
     testClock();
     testShared();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

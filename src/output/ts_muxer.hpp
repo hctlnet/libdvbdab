@@ -203,9 +203,13 @@ public:
     void setNowPlayingBySubch(uint8_t subchannel_id, const std::string& title, const std::string& artist = "");
 
     /**
-     * @brief Update EPG schedule (triggers EIT schedule regeneration)
-     * @param service_id Service ID
-     * @param schedule   Full schedule with programmes
+     * @brief Sets what the programme guide says about a service, for the EIT
+     * @param service_id Service ID; ignored if the TS does not have it
+     * @param schedule   Its programmes, and the period the schedule is for
+     *
+     * Everything the service has in this period is replaced. A schedule without
+     * a period is for the time from the start of its first programme to the end
+     * of its last one. Programmes outside the period stay.
      */
     void updateSchedule(uint16_t service_id, const EpgSchedule& schedule);
 
@@ -455,9 +459,8 @@ private:
     static constexpr int64_t TDT_INTERVAL_PTS = 5 * 90000;
     int64_t utc_ms_{-1};
     int64_t tdt_sent_{-1};
-    static constexpr size_t MAX_SCHEDULES = 256;         // services with a schedule
     static constexpr size_t MAX_PROGRAMMES = 1024;       // of one service
-    static constexpr time_t SCHEDULE_PAST_SECONDS = 6 * 3600;  // kept after its end
+    static constexpr time_t SCHEDULE_PAST_SECONDS = 6 * 3600;  // how long a programme is kept after its end
 };
 
 } // namespace dvbdab
