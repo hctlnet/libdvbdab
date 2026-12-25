@@ -8,6 +8,7 @@
 //   ETSI EN 300 468 - DVB SI (Service Information)
 //   ETSI EN 300 799 - ETI (Ensemble Transport Interface)
 
+#include <cstddef>
 #include <cstdint>
 
 namespace dvbdab {

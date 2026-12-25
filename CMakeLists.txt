@@ -473,6 +473,7 @@ install(FILES
     src/output/aac_transcoder.hpp
     src/output/dab_mp2_decoder.hpp
     src/output/pad_decoder.hpp
+    src/output/rds_uecp.hpp
     src/output/spi_schedule_bridge.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dvbdab/output
 )
