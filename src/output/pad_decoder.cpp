@@ -21,6 +21,8 @@ constexpr uint8_t APP_DL_START = 2;
 constexpr uint8_t APP_DL_CONT = 3;
 constexpr uint8_t APP_MOT_START = 12;
 constexpr uint8_t APP_MOT_CONT = 13;
+// (not in the table of the standard: the rest of a length indicator has no type of its own)
+constexpr uint8_t APP_DG_LENGTH_CONT = 0x20 | APP_DG_LENGTH;
 
 } // namespace
 
@@ -29,6 +31,7 @@ constexpr uint8_t APP_MOT_CONT = 13;
 // types, clause 7.4.3)
 uint8_t PadDecoder::continuation(uint8_t app_type) const {
     switch (app_type) {
+    case APP_DG_LENGTH: return APP_DG_LENGTH_CONT;
     case 2: return 3;    // dynamic label
     case 12: return 13;  // MOT
     case 14: return 15;  // MOT, conditional access
@@ -62,20 +65,7 @@ PadDecoder::PadDecoder() = default;
 PadDecoder::~PadDecoder() = default;
 
 void PadDecoder::reset() {
-    last_type_ = 0;
-    last_len_ = 0;
-    dg_.clear();
-    dg_need_ = 0;
-    dg_active_ = false;
-    dg_len_next_ = 0;
-    mot_dg_.clear();
-    mot_len_ = 0;
-    mot_active_ = false;
-    for (auto& a : apps_) {
-        a.dg.clear();
-        a.len = 0;
-        a.active = false;
-    }
+    discontinuity();
     seg_toggle_ = -1;
     for (auto& s : seg_) s.clear();
     seg_have_ = 0;
@@ -96,7 +86,8 @@ void PadDecoder::discontinuity() {
     dg_need_ = 0;
     dg_active_ = false;
     last_type_ = 0;
-    last_len_ = 0;
+    last_field_ = 0;
+    dg_len_.clear();
     dg_len_next_ = 0;
     mot_dg_.clear();
     mot_len_ = 0;
@@ -141,7 +132,7 @@ void PadDecoder::process(const uint8_t* xpad, size_t room, const uint8_t* fpad) 
     bool ci_flag = (fpad[1] & 0x02) != 0;
     // byte k of the X-PAD (its bytes are in reverse order at the end of the room)
     auto xb = [&](size_t k) { return xpad[room - 1 - k]; };
-    uint8_t buf[48];
+    uint8_t buf[4 + 4 * 48];   // the longest field there is
 
     if (xpad_ind == 1) {
         // short X-PAD: 4 bytes, with a contents indicator the first of them
@@ -155,14 +146,15 @@ void PadDecoder::process(const uint8_t* xpad, size_t room, const uint8_t* fpad) 
         size_t n = 4 - at;
         for (size_t k = 0; k < n; k++) buf[k] = xb(at + k);
         last_type_ = app;
-        last_len_ = n;
+        last_field_ = 4;
         if (app) subfield(app, buf, n);
         return;
     }
     if (xpad_ind != 2) return;  // none (0) or reserved (3)
 
     // variable size X-PAD: with a contents indicator list (up to 4, an end
-    // marker of type 0 after fewer), else one subfield continuing the last one
+    // marker of type 0 after fewer); without one the field is as long as the
+    // last one, and all of it continues the last subfield
     struct Sub { uint8_t app; size_t len; };
     Sub subs[4];
     size_t nsubs = 0, at = 0, total = 0;
@@ -175,20 +167,27 @@ void PadDecoder::process(const uint8_t* xpad, size_t room, const uint8_t* fpad) 
             total += XPAD_SUBFIELD_LEN[ci >> 5];
         }
     } else if (last_type_) {
-        subs[nsubs++] = {continuation(last_type_), last_len_};
-        total = last_len_;
+        subs[nsubs++] = {continuation(last_type_), last_field_};
+        total = last_field_;
     }
-    if (!nsubs || at + total > room) {
+    if (!nsubs) {
+        // Only an end marker: the field has no data (clause 7.4.3), and a data
+        // group that goes on later comes with a contents indicator. (Or there is
+        // no list, and the frame this one continues was lost.)
+        last_type_ = 0;
+        return;
+    }
+    if (at + total > room) {
         discontinuity();  // does not fit: the X-PAD of this frame is not what it says
         return;
     }
+    last_field_ = at + total;
     for (size_t i = 0; i < nsubs; i++) {
         for (size_t k = 0; k < subs[i].len; k++) buf[k] = xb(at + k);
         subfield(subs[i].app, buf, subs[i].len);
         at += subs[i].len;
     }
     last_type_ = subs[nsubs - 1].app;
-    last_len_ = subs[nsubs - 1].len;
 }
 
 void PadDecoder::subfield(uint8_t app_type, const uint8_t* data, size_t len) {
@@ -198,13 +197,22 @@ void PadDecoder::subfield(uint8_t app_type, const uint8_t* data, size_t len) {
         dg_active_ = true;
     } else if (app_type == APP_DL_CONT && dg_active_) {
         dg_.insert(dg_.end(), data, data + len);
-    } else if (app_type == APP_DG_LENGTH) {
+    } else if (app_type == APP_DG_LENGTH || app_type == APP_DG_LENGTH_CONT) {
         // the length of the data group that begins next (EN 300 401, 7.4.5.1.1):
-        // Rfa (2 bits), length (14 bits), CRC. (A data group of another
-        // application that is not complete yet goes on.)
-        dg_len_next_ = 0;
-        if (len >= 4 && crc16_ccitt_xor(data, 2) == static_cast<uint16_t>(data[2] << 8 | data[3]))
-            dg_len_next_ = static_cast<size_t>(data[0] & 0x3F) << 8 | data[1];
+        // Rfa (2 bits), length (14 bits), CRC; in short X-PAD the last byte comes in
+        // the next frame (7.4.5.1.3). (A data group of another application that is
+        // not complete yet goes on.)
+        if (app_type == APP_DG_LENGTH) {
+            dg_len_.clear();
+            dg_len_next_ = 0;
+        } else if (dg_len_.empty()) {
+            return;
+        }
+        dg_len_.insert(dg_len_.end(), data, data + len);
+        if (dg_len_.size() < 4) return;
+        if (!CHECKSUMS_CHECKED || crc16_ccitt_xor(dg_len_.data(), 2) == static_cast<uint16_t>(dg_len_[2] << 8 | dg_len_[3]))
+            dg_len_next_ = static_cast<size_t>(dg_len_[0] & 0x3F) << 8 | dg_len_[1];
+        dg_len_.clear();
         return;
     } else if (app_type == APP_MOT_START) {
         mot_dg_.assign(data, data + len);

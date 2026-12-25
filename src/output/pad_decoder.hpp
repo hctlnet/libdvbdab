@@ -163,6 +163,7 @@ private:
     // group length indicator (clause 7.4.5.1.1; 0: none said): of whichever
     // application starts one next
     size_t dg_len_next_{0};
+    std::vector<uint8_t> dg_len_;   // the indicator: in short X-PAD it takes two frames
 
     // X-PAD MOT: the data group being collected, its length from the data
     // group length indicator before it (0: none said)
@@ -190,10 +191,12 @@ private:
     void labelComplete();
     void emitTags();
 
-    // X-PAD: the application type and length of the last data subfield (a
-    // variable X-PAD without contents indicator continues it)
+    // X-PAD: the application type of the last data subfield, and the length of
+    // the whole field with its contents indicators (clause 7.4.2.2: a variable
+    // X-PAD without contents indicators is as long as the one before, and all of
+    // it continues the last subfield)
     uint8_t last_type_ = 0;
-    size_t last_len_ = 0;
+    size_t last_field_ = 0;
 
     // the dynamic label data group being collected
     std::vector<uint8_t> dg_;

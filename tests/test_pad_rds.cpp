@@ -64,13 +64,128 @@ static void feed(PadDecoder& pad, const Bytes& dg) {
     pad.process(room.data(), room.size(), fpad);
 }
 
-static void feed_label(PadDecoder& pad, int toggle, const std::string& text, size_t per_segment = 16) {
+static void feed_label(PadDecoder& pad, int toggle, const std::string& text, size_t per_segment = 16,
+                       uint8_t charset = DAB_CHARSET_EBU_LATIN) {
     int n = static_cast<int>((text.size() + per_segment - 1) / per_segment);
     for (int i = 0; i < n; i++)
-        feed(pad, segment(toggle, i, i == n - 1, DAB_CHARSET_EBU_LATIN, text.substr(i * per_segment, per_segment)));
+        feed(pad, segment(toggle, i, i == n - 1, charset, text.substr(i * per_segment, per_segment)));
+}
+
+// An MSC data group of this many bytes with its CRC, and the X-PAD data group that says
+// its length
+static Bytes data_group(size_t len, uint8_t seed) {
+    Bytes dg = {0x43, 0x00};
+    while (dg.size() + 2 < len) dg.push_back(static_cast<uint8_t>(seed + dg.size() * 5));
+    const uint16_t c = crc16_ccitt_xor(dg.data(), dg.size());
+    dg.push_back(static_cast<uint8_t>(c >> 8));
+    dg.push_back(static_cast<uint8_t>(c));
+    return dg;
+}
+
+static Bytes length_indicator(const Bytes& dg) {
+    Bytes l = {static_cast<uint8_t>(dg.size() >> 8), static_cast<uint8_t>(dg.size())};
+    const uint16_t c = crc16_ccitt_xor(l.data(), l.size());
+    l.push_back(static_cast<uint8_t>(c >> 8));
+    l.push_back(static_cast<uint8_t>(c));
+    return l;
+}
+
+// One frame with this X-PAD field, in its logical order: a short one (indicator 1) or one
+// of variable size (2), with contents indicators or without. The frame may have more room.
+static void feed_field(PadDecoder& pad, int indicator, bool with_ci, const Bytes& field, size_t more_room = 0) {
+    Bytes room(more_room, 0xEE);
+    room.insert(room.end(), field.rbegin(), field.rend());
+    const uint8_t fpad[2] = {static_cast<uint8_t>(indicator << 4), static_cast<uint8_t>(with_ci ? 0x02 : 0x00)};
+    pad.process(room.data(), room.size(), fpad);
+}
+
+// The next n bytes of a data group, padded with zeros behind its end
+static Bytes take(const Bytes& dg, size_t& at, size_t n) {
+    Bytes out;
+    while (out.size() < n) out.push_back(at < dg.size() ? dg[at++] : 0);
+    return out;
+}
+
+static Bytes operator+(Bytes a, const Bytes& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// How data groups go over several X-PAD fields (EN 300 401, clause 7.4.2)
+static void test_fields() {
+    // (application type, code of the length) of a contents indicator
+    const auto ci = [](int type, int length) { return static_cast<uint8_t>(length << 5 | type); };
+    const Bytes slide = data_group(400, 0x20);
+    PadDecoder pad;
+    std::vector<Bytes> got;
+    pad.setMotDataGroupCallback([&](const uint8_t* d, size_t n) { got.emplace_back(d, d + n); });
+
+    for (int more_room : {0, 25}) {
+        got.clear();
+        size_t at = 0;
+        const Bytes first = Bytes{ci(1, 0), ci(12, 7), 0} + length_indicator(slide) + take(slide, at, 48);
+        feed_field(pad, 2, true, first, static_cast<size_t>(more_room));
+        while (at < slide.size()) feed_field(pad, 2, false, take(slide, at, first.size()), static_cast<size_t>(more_room));
+        check(got.size() == 1 && got[0] == slide,
+              more_room ? "the same in a frame with more room than the field (MPEG audio)"
+                        : "a data group in fields without contents indicators: each as long as the first one, all of it data");
+    }
+    {
+        got.clear();
+        size_t at = 0;
+        feed_field(pad, 2, true, Bytes{ci(1, 0), ci(12, 5), 0} + length_indicator(slide) + take(slide, at, 24));
+        feed_field(pad, 2, false, take(slide, at, 31));
+        feed_field(pad, 2, true, Bytes{ci(13, 7), 0} + take(slide, at, 48));   // another length: with a list
+        while (at < slide.size()) feed_field(pad, 2, false, take(slide, at, 50));
+        check(got.size() == 1 && got[0] == slide, "and on in longer fields after a new list");
+    }
+    {
+        got.clear();
+        size_t at = 0;
+        feed_field(pad, 2, true, Bytes{ci(1, 0), ci(12, 7), 0} + length_indicator(slide) + take(slide, at, 48));
+        feed_field(pad, 2, true, Bytes(50, 0));   // an end marker alone
+        while (at < slide.size()) feed_field(pad, 2, true, Bytes{ci(13, 7), 0} + take(slide, at, 48));
+        check(got.size() == 1 && got[0] == slide, "a field that says it has no data does not end a data group");
+        at = 0;
+        got.clear();
+        feed_field(pad, 2, true, Bytes{ci(1, 0), ci(12, 7), 0} + length_indicator(slide) + take(slide, at, 48));
+        feed_field(pad, 2, true, Bytes{ci(13, 7), ci(3, 7), 0} + take(slide, at, 48));   // 99 bytes announced, 51 there
+        while (at < slide.size()) feed_field(pad, 2, true, Bytes{ci(13, 7), 0} + take(slide, at, 48));
+        check(got.empty(), "but one that is shorter than it says does");
+    }
+    {
+        // short X-PAD: 4 bytes a frame, the length indicator in two of them (clause 7.4.5.1.3)
+        got.clear();
+        std::string label;
+        pad.setDLSCallback([&](const std::string& t) { label = t; });
+        const Bytes dg = data_group(40, 0x44), length = length_indicator(dg), text = segment(0, 0, true, 0, "On air");
+        const auto short_field = [&](uint8_t type, const Bytes& from, size_t& at) {
+            feed_field(pad, 1, type != 0, type ? Bytes{type} + take(from, at, 3) : take(from, at, 4));
+        };
+        size_t l = 0, at = 0, t = 0;
+        short_field(1, length, l);
+        short_field(0, length, l);
+        short_field(12, dg, at);
+        short_field(0, dg, at);
+        short_field(2, text, t);   // a label in between
+        while (t < text.size()) short_field(0, text, t);
+        short_field(13, dg, at);
+        while (at < dg.size()) short_field(0, dg, at);
+        check(got.size() == 1 && got[0] == dg && label == "On air",
+              "short X-PAD: a data group whose length comes in two frames, with a label in between");
+        got.clear();
+        l = at = 0;
+        short_field(1, length, l);
+        pad.discontinuity();
+        short_field(0, length, l);
+        short_field(12, dg, at);
+        while (at < dg.size()) short_field(0, dg, at);
+        check(got.empty(), "short X-PAD: half a length indicator says nothing");
+    }
 }
 
 int main() {
+    test_fields();
     {
         PadDecoder pad;
         std::vector<std::string> labels;
@@ -605,23 +720,29 @@ int main() {
             return l;
         };
         static const size_t sizes[8] = {4, 6, 8, 12, 16, 24, 32, 48};
-        // one frame of variable X-PAD: subfields (application type, bytes), with
-        // contents indicators, or without (one subfield that continues the last)
-        auto frame = [](PadDecoder& pad, const std::vector<std::pair<uint8_t, Bytes>>& subs, bool with_ci) {
+        // one frame of variable X-PAD: subfields (application type, bytes) with
+        // contents indicators, or without: a field as long as the last one, all of
+        // it a continuation of its last subfield
+        size_t field = 0;
+        auto frame = [&field](PadDecoder& pad, const std::vector<std::pair<uint8_t, Bytes>>& subs, bool with_ci) {
             Bytes x, data;
+            if (!with_ci) {
+                check(subs.size() == 1 && subs[0].second.size() == field, "(the field is as long as the one before)");
+                feed_field(pad, 2, false, subs[0].second);
+                return;
+            }
             for (const auto& [app, b] : subs) {
                 int code = 0;
                 while (sizes[code] < b.size()) code++;
-                if (with_ci) x.push_back(static_cast<uint8_t>(code << 5 | app));
+                x.push_back(static_cast<uint8_t>(code << 5 | app));
                 Bytes f = b;
                 f.resize(sizes[code], 0);
                 data.insert(data.end(), f.begin(), f.end());
             }
-            if (with_ci && subs.size() < 4) x.push_back(0);   // end marker
+            if (subs.size() < 4) x.push_back(0);   // end marker
             x.insert(x.end(), data.begin(), data.end());
-            Bytes room(x.rbegin(), x.rend());
-            const uint8_t fpad[2] = {0x20, static_cast<uint8_t>(with_ci ? 0x02 : 0x00)};
-            pad.process(room.data(), room.size(), fpad);
+            field = x.size();
+            feed_field(pad, 2, true, x);
         };
         auto part = [](const Bytes& b, size_t from, size_t to) {
             return Bytes(b.begin() + static_cast<std::ptrdiff_t>(from), b.begin() + static_cast<std::ptrdiff_t>(to));
@@ -632,9 +753,9 @@ int main() {
         pad.setAppDataGroupCallback(8, [&](const uint8_t* d, size_t n) { got_spi.emplace_back(d, d + n); });
         pad.setMotDataGroupCallback([&](const uint8_t* d, size_t n) { got_mot.emplace_back(d, d + n); });
         frame(pad, {{1, length_of(spi)}, {8, part(spi, 0, 24)}}, true);
-        frame(pad, {{0, part(spi, 24, 48)}}, false);
+        frame(pad, {{0, part(spi, 24, 55)}}, false);
         frame(pad, {{1, length_of(mot)}, {12, part(mot, 0, 16)}}, true);
-        frame(pad, {{9, part(spi, 48, 60)}}, true);
+        frame(pad, {{9, part(spi, 55, 60)}}, true);
         frame(pad, {{13, part(mot, 16, 40)}}, true);
         check(got_spi.size() == 1 && got_spi[0] == spi, "X-PAD data groups of a user application on types 8 and 9");
         check(got_mot.size() == 1 && got_mot[0] == mot,
