@@ -11,31 +11,10 @@ PF_Reassembler::PF_Reassembler() {
 
 void PF_Reassembler::reset() {
     collectors_.clear();
-    af_buffer_.clear();
-    newest_pseq_ = -1;
+    newest_ = -1;
+    next_ = -1;
+    behind_ = 0;
     plen_ = 0;
-}
-
-void PF_Reassembler::cleanup_old_collectors() {
-    // Remove completed collectors when we have too many
-    if (collectors_.size() > 16) {
-        auto it = collectors_.begin();
-        while (collectors_.size() > 8 && it != collectors_.end()) {
-            if (it->second.processed) {
-                it = collectors_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    // Ones that are not done and never will be (sequence numbers far from
-    // the latest: a jump of the counter, damaged headers): all but the latest
-    if (collectors_.size() > MAX_PF_COLLECTORS) {
-        for (auto it = collectors_.begin(); it != collectors_.end();) {
-            if (it->first != newest_pseq_) it = collectors_.erase(it);
-            else ++it;
-        }
-    }
 }
 
 bool PF_Reassembler::parse_pf_header(const uint8_t* pkt, size_t len, PF_Header& hdr) {
@@ -97,147 +76,163 @@ bool PF_Reassembler::parse_pf_header(const uint8_t* pkt, size_t len, PF_Header& 
     return true;
 }
 
-const uint8_t* PF_Reassembler::add_fragment(const PF_Header& hdr, const uint8_t* pkt, size_t len, size_t& af_len) {
-    af_len = 0;
+uint32_t PF_Reassembler::Collector::last_missing() const {
+    uint32_t i = fcount;
+    for (auto it = fragments.rbegin(); it != fragments.rend() && it->first + 1 == i; ++it) i--;
+    return i ? i - 1 : 0;
+}
 
+bool PF_Reassembler::Collector::reached(uint32_t findex) const {
+    if (fragments.empty()) return false;
+    const uint32_t last = fragments.rbegin()->first;
+    // (AF packets may differ in their number of fragments: the last one is the end of any)
+    return last >= findex || last + 1 == fcount;
+}
+
+void PF_Reassembler::add_fragment(const PF_Header& hdr, const uint8_t* pkt, size_t len) {
     // Calculate header size
     size_t hdr_size = 12;
     if (hdr.fec) hdr_size += 2;   // RSk, RSz
     if (hdr.addr) hdr_size += 4;  // Source, Dest
     hdr_size += 2;                // HCRC
 
-    if (len < hdr_size + hdr.plen) return nullptr;
-
+    if (len < hdr_size || hdr.plen > len - hdr_size) return;
     const uint8_t* payload = pkt + hdr_size;
 
-    // the latest sequence number (a later one is 1..32767 on, modulo 65536)
-    if (newest_pseq_ < 0 || ((hdr.pseq - newest_pseq_) & 0xFFFF) - 1 < 32767) {
-        newest_pseq_ = hdr.pseq;
-    }
-    if (!hdr.fec && hdr.findex + 1 < hdr.fcount) {
-        plen_ = hdr.plen;
-    }
+    // The number nearest to the newest one that has these 16 bits
+    const auto count_on = [&hdr](int64_t from) {
+        return from + static_cast<int16_t>(static_cast<uint16_t>(hdr.pseq - static_cast<uint16_t>(from)));
+    };
+    int64_t number = newest_ < 0 ? 65536 + hdr.pseq : count_on(newest_);
 
-    // Get or create collector for this pseq
-    PF_Collector& c = collectors_[hdr.pseq];
+    // A sender that starts anew, or another one that takes over, goes on with
+    // numbers of its own. If they are far behind the newest one, its packets
+    // would pass for old ones until it has caught up, which takes up to 13
+    // minutes. A few such packets in a row are therefore the start of a new
+    // count.
+    if (number + AFS_OPEN <= newest_) {
+        if (++behind_ < BEHIND_MAX) return;
+        LOG_DEBUG(PF, "the sequence numbers begin anew at " << hdr.pseq);
+        reset();
+        number = 65536 + hdr.pseq;
+    }
+    behind_ = 0;
+    newest_ = std::max(newest_, number);
+    if (!hdr.fec && hdr.findex + 1 < hdr.fcount) plen_ = hdr.plen;
 
-    // Initialize if new OR if this pseq was previously processed (pseq wrapped around)
-    if (c.fcount == 0 || c.processed) {
-        c.pseq = hdr.pseq;
+    if (number < next_) return;   // handed out already
+
+    Collector& c = collectors_[number];
+    if (c.fcount == 0) {
         c.fcount = hdr.fcount;
         c.fec = hdr.fec;
-        c.rsk = hdr.fec ? hdr.rsk : hdr.fcount;
+        c.rsk = hdr.fec ? hdr.rsk : 0;
         c.rsz = hdr.fec ? hdr.rsz : 0;
-        c.fragments_collected = 0;
-        c.bytes = 0;
-        c.processed = false;
-        c.fragments.clear();
     }
-
-    if (hdr.findex >= c.fcount) return nullptr;
-    if (c.fragments.count(hdr.findex)) return nullptr;  // Already have this fragment
-    if (c.bytes + hdr.plen > MAX_PF_PAYLOAD) return nullptr;
-
-    // Store fragment
-    c.fragments[hdr.findex].assign(payload, payload + hdr.plen);
-    c.fragments_collected++;
-    c.bytes += hdr.plen;
-
-    // Check if we have all fragments
-    if (c.fragments_collected < c.fcount) {
-        return nullptr;  // Not complete yet
-    }
-
-    // All fragments received - concatenate
-    c.processed = true;
-    af_buffer_.clear();
-
-    if (c.fec) {
-        // FEC mode: RS block de-interleaving (ETSI TS 102 821)
-        // Same logic as eti-tools pf_parser.c
-        auto it0 = c.fragments.find(0);
-        if (it0 == c.fragments.end() || it0->second.empty()) return nullptr;
-        size_t plen = it0->second.size();
-
-        // Step 1: De-interleave all fragments into rs_block
-        // rs_block[k * fcount + j] = fragment[j][k]
-        size_t rs_block_size = c.fcount * plen;
-        if (rs_block_size > MAX_PF_PAYLOAD) return nullptr;
-        std::vector<uint8_t> rs_block(rs_block_size);
-
-        for (uint32_t j = 0; j < c.fcount; j++) {
-            auto it = c.fragments.find(j);
-            if (it == c.fragments.end()) return nullptr;
-            for (size_t k = 0; k < plen && k < it->second.size(); k++) {
-                rs_block[k * c.fcount + j] = it->second[k];
-            }
-        }
-
-        // Step 2: Extract data bytes from RS chunks
-        // Each chunk is RSk+48 bytes (data + parity)
-        // We only keep the first RSk bytes from each chunk
-        size_t chunk_size = c.rsk + 48;
-        size_t cmax = rs_block_size / chunk_size;
-
-        // Final AF size: cmax * RSk, minus trailing padding (RSz)
-        size_t af_size = cmax * c.rsk;
-        if (af_size > c.rsz) {
-            af_size -= c.rsz;
-        }
-
-        af_buffer_.resize(af_size);
-        size_t out_pos = 0;
-
-        for (size_t i = 0; i < cmax && out_pos < af_size; i++) {
-            const uint8_t* chunk_begin = rs_block.data() + chunk_size * i;
-            size_t bytes_to_copy = std::min(static_cast<size_t>(c.rsk), af_size - out_pos);
-            std::copy(chunk_begin, chunk_begin + bytes_to_copy, af_buffer_.begin() + out_pos);
-            out_pos += bytes_to_copy;
-        }
-    } else {
-        // Non-FEC mode: simple concatenation
-        for (uint32_t i = 0; i < c.fcount; i++) {
-            auto it = c.fragments.find(i);
-            if (it == c.fragments.end()) return nullptr;
-            af_buffer_.insert(af_buffer_.end(), it->second.begin(), it->second.end());
-        }
-    }
-
-    cleanup_old_collectors();
-
-    af_len = af_buffer_.size();
-    return af_buffer_.data();
+    if (hdr.findex >= c.fcount || hdr.fec != c.fec || c.bytes + hdr.plen > MAX_PF_PAYLOAD) return;
+    if (c.fragments.emplace(hdr.findex, std::vector<uint8_t>(payload, payload + hdr.plen)).second) c.bytes += hdr.plen;
 }
 
-bool PF_Reassembler::take_partial(PF_Partial& out) {
-    cleanup_old_collectors();
-    for (auto& [pseq, c] : collectors_) {
-        if (c.processed || c.fragments_collected == 0 || newest_pseq_ < 0) continue;
-        uint16_t age = (newest_pseq_ - pseq) & 0xFFFF;
-        if (age < 1 || age >= 32768) continue;
-        // done with it, used or not: it stays incomplete; collectors that are
-        // not done never go (cleanup_old_collectors), and one with the same
-        // number 65536 AFs later would take its old fragments
-        c.processed = true;
-        if (c.fec) continue;
-        // the fragments but the last are plen bytes: from this AF, or the last one
-        size_t plen = 0;
-        for (const auto& [i, f] : c.fragments)
-            if (i + 1 < c.fcount) plen = f.size();
-        if (plen == 0) plen = plen_;
-        if (plen == 0 || c.fcount == 0 || c.fcount * plen > MAX_PF_PAYLOAD) continue;
-        out.pseq = pseq;
-        out.data.assign(c.fcount * plen, 0);
-        out.valid.clear();
-        for (const auto& [i, f] : c.fragments) {
-            size_t at = i * plen;
-            if (i >= c.fcount || f.size() > plen || at + f.size() > out.data.size()) continue;
-            std::copy(f.begin(), f.end(), out.data.begin() + at);
-            out.valid.emplace_back(at, at + f.size());
+// Whether the missing part of an AF packet will not come any more (c: what has
+// come of it, nullptr: nothing at all)
+bool PF_Reassembler::overdue(int64_t number, const Collector* c) const {
+    if (number + AFS_OPEN <= newest_) return true;
+    const uint32_t missing = c ? c->last_missing() : MAX_PF_FRAGMENTS;
+    for (auto it = collectors_.lower_bound(number + AFS_AHEAD); it != collectors_.end(); ++it)
+        if (it->second.reached(missing)) return true;
+    return false;
+}
+
+bool PF_Reassembler::take(AF_Packet& out) {
+    out.first = next_ < 0;
+    if (next_ < 0) {
+        // Begin with the first one that is complete; nothing before it is waited for
+        auto it = collectors_.begin();
+        while (it != collectors_.end() && !it->second.complete()) ++it;
+        const bool found = it != collectors_.end();
+        if (found) next_ = it->first;
+        else it = collectors_.lower_bound(newest_ - AFS_OPEN + 1);
+        collectors_.erase(collectors_.begin(), it);
+        if (!found) return false;
+    }
+    while (!collectors_.empty()) {
+        const auto it = collectors_.begin();
+        if (it->first > next_) {
+            // nothing has come of the next one
+            if (!overdue(next_, nullptr)) return false;
+            next_ = std::min(it->first, std::max(next_ + 1, newest_ - AFS_OPEN + 1));
+            continue;
         }
-        if (!out.valid.empty()) return true;
+        const Collector& c = it->second;
+        out.complete = c.complete();
+        if (!out.complete && !overdue(next_, &c)) return false;
+        out.pseq = static_cast<uint16_t>(next_);
+        const bool usable = join(c, out);
+        collectors_.erase(it);
+        next_++;
+        if (usable) return true;
     }
     return false;
+}
+
+bool PF_Reassembler::join(const Collector& c, AF_Packet& out) const {
+    out.data.clear();
+    out.valid.clear();
+    if (!out.complete) return join_partial(c, out);
+    if (c.fec) return join_fec(c, out);
+    for (const auto& f : c.fragments) out.data.insert(out.data.end(), f.second.begin(), f.second.end());
+    out.valid.emplace_back(0, out.data.size());
+    return true;
+}
+
+// FEC mode: RS block de-interleaving (ETSI TS 102 821), the same logic as in
+// pf_parser.c of eti-tools
+bool PF_Reassembler::join_fec(const Collector& c, AF_Packet& out) const {
+    const size_t plen = c.fragments.begin()->second.size();
+    const size_t rs_block_size = c.fcount * plen;
+    if (plen == 0 || rs_block_size > MAX_PF_PAYLOAD) return false;
+
+    // Step 1: De-interleave all fragments: rs_block[k * fcount + j] = fragment[j][k]
+    std::vector<uint8_t> rs_block(rs_block_size);
+    for (const auto& [j, f] : c.fragments) {
+        for (size_t k = 0; k < plen && k < f.size(); k++) rs_block[k * c.fcount + j] = f[k];
+    }
+
+    // Step 2: Each chunk has RSk data bytes and 48 bytes of parity; the last
+    // RSz data bytes of all are padding
+    const size_t chunk_size = static_cast<size_t>(c.rsk) + 48;
+    const size_t chunks = rs_block_size / chunk_size;
+    size_t af_size = chunks * c.rsk;
+    if (af_size > c.rsz) af_size -= c.rsz;
+
+    out.data.resize(af_size);
+    size_t pos = 0;
+    for (size_t i = 0; i < chunks && pos < af_size; i++) {
+        const uint8_t* chunk = rs_block.data() + chunk_size * i;
+        const size_t n = std::min(static_cast<size_t>(c.rsk), af_size - pos);
+        std::copy(chunk, chunk + n, out.data.begin() + pos);
+        pos += n;
+    }
+    out.valid.emplace_back(0, out.data.size());
+    return true;
+}
+
+bool PF_Reassembler::join_partial(const Collector& c, AF_Packet& out) const {
+    if (c.fec) return false;
+    // all fragments but the last have plen bytes: known from this AF, or from an earlier one
+    size_t plen = plen_;
+    if (const auto& f = *c.fragments.begin(); f.first + 1 < c.fcount) plen = f.second.size();
+    if (plen == 0 || c.fcount * plen > MAX_PF_PAYLOAD) return false;
+    out.data.assign(c.fcount * plen, 0);
+    for (const auto& [i, f] : c.fragments) {
+        const size_t at = i * plen;
+        if (f.size() > plen) continue;
+        std::copy(f.begin(), f.end(), out.data.begin() + at);
+        // fragments that adjoin become one range, because a TAG may lie across their border
+        if (!out.valid.empty() && out.valid.back().second == at) out.valid.back().second = at + f.size();
+        else out.valid.emplace_back(at, at + f.size());
+    }
+    return !out.valid.empty();
 }
 
 } // namespace dvbdab

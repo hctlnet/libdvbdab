@@ -1,685 +1,389 @@
 #include "ehb_parser.hpp"
-#include <cstring>
-#include <cstdio>
+#include "spi_tlv.hpp"
+#include "../logging.h"
 #include <algorithm>
-
-// ETSI TS 102 371 EPG Binary Parser
-// Based on working Python implementation from eti-na-parser
+#include <map>
+#include <utility>
 
 namespace dvbdab {
 
-// Element tags per ETSI TS 102 371
-enum EhbElementTag : uint8_t {
-    TAG_EPG = 0x02,
-    TAG_SERVICE_INFO = 0x03,
-    TAG_TOKEN_TABLE = 0x04,
-    TAG_OBSOLETE = 0x05,
-    TAG_DEFAULT_LANGUAGE = 0x06,
-    TAG_SHORT_NAME = 0x10,
-    TAG_MEDIUM_NAME = 0x11,
-    TAG_LONG_NAME = 0x12,
-    TAG_MEDIA_DESCRIPTION = 0x13,
-    TAG_GENRE = 0x14,
-    TAG_KEYWORDS = 0x16,
-    TAG_MEMBER_OF = 0x17,
-    TAG_LINK = 0x18,
-    TAG_LOCATION = 0x19,
-    TAG_SHORT_DESCRIPTION = 0x1A,
-    TAG_LONG_DESCRIPTION = 0x1B,
-    TAG_PROGRAMME = 0x1C,
-    TAG_PROGRAMME_GROUPS = 0x20,
-    TAG_SCHEDULE = 0x21,
-    TAG_PROGRAMME_GROUP = 0x23,
-    TAG_SCOPE = 0x24,
-    TAG_SERVICE_SCOPE = 0x25,
-    TAG_ENSEMBLE = 0x26,
-    TAG_SERVICE = 0x28,
-    TAG_BEARER = 0x29,
-    TAG_MULTIMEDIA = 0x2B,
-    TAG_TIME = 0x2C,
-    TAG_BEARER_2 = 0x2D,
-    TAG_RELATIVE_TIME = 0x2F,
-    TAG_RADIODNS = 0x31,
-    TAG_GEOLOCATION = 0x32,
-    TAG_COUNTRY = 0x33,
-    TAG_ON_DEMAND = 0x36,
-    TAG_PRESENTATION_TIME = 0x37,
-    TAG_ACQUISITION_TIME = 0x38,
+namespace {
+
+// Tags of ETSI TS 102 371
+constexpr uint8_t TAG_CDATA = 0x01;
+constexpr uint8_t TAG_EPG = 0x02;
+constexpr uint8_t TAG_TOKEN_TABLE = 0x04;
+constexpr uint8_t TAG_DEFAULT_LANGUAGE = 0x06;
+constexpr uint8_t TAG_SHORT_NAME = 0x10;
+constexpr uint8_t TAG_MEDIUM_NAME = 0x11;
+constexpr uint8_t TAG_LONG_NAME = 0x12;
+constexpr uint8_t TAG_MEDIA_DESCRIPTION = 0x13;
+constexpr uint8_t TAG_LOCATION = 0x19;
+constexpr uint8_t TAG_SHORT_DESCRIPTION = 0x1A;
+constexpr uint8_t TAG_LONG_DESCRIPTION = 0x1B;
+constexpr uint8_t TAG_PROGRAMME = 0x1C;
+constexpr uint8_t TAG_SCHEDULE = 0x21;
+constexpr uint8_t TAG_SCOPE = 0x24;
+constexpr uint8_t TAG_SERVICE_SCOPE = 0x25;
+constexpr uint8_t TAG_TIME = 0x2C;
+constexpr uint8_t TAG_LOCATION_BEARER = 0x2D;
+
+constexpr uint8_t ATTR_LANGUAGE = 0x80;        // of a name or a description
+constexpr uint8_t ATTR_SCOPE_START = 0x80;
+constexpr uint8_t ATTR_SCOPE_STOP = 0x81;
+constexpr uint8_t ATTR_ID = 0x80;              // of a serviceScope and a bearer
+constexpr uint8_t ATTR_SHORT_ID = 0x81;        // of a programme
+constexpr uint8_t ATTR_TIME = 0x80;            // of a time
+constexpr uint8_t ATTR_DURATION = 0x81;
+
+// Parameters of the MOT header that belong to the programme guide (clause 6.4)
+constexpr uint8_t CONTENT_TYPE_GUIDE = 7;
+constexpr uint8_t PARAM_SCOPE_START = 0x25;
+constexpr uint8_t PARAM_SCOPE_END = 0x26;
+constexpr uint8_t PARAM_SCOPE_ID = 0x27;
+
+// Limits, because tokens can make a small file very large
+constexpr size_t MAX_FILE = 1024 * 1024;
+constexpr size_t MAX_TEXT = 8192;                  // one text
+constexpr size_t MAX_TEXTS = 4 * 1024 * 1024;      // all texts of a file
+constexpr size_t MAX_EVENTS = 4096;
+constexpr size_t MAX_SERVICES = 64;                // an ensemble has no more than that
+
+constexpr uint32_t DURATION_NOT_SAID = 3600;
+constexpr uint32_t DURATION_LONGEST = 65520;       // the field ends at 65535, which encoders use for whole days
+
+// These bytes stand for the strings of the token table
+bool isToken(uint8_t b) {
+    return (b >= 0x01 && b <= 0x08) || b == 0x0B || b == 0x0C || (b >= 0x0E && b <= 0x13);
+}
+
+// A point in time (clause 4.7.4): a reserved bit, the date as Modified Julian
+// Date (17 bits), a reserved bit, one flag for a local time offset and one for
+// seconds behind it, hours (5) and minutes (6). The time is UTC; the offset
+// only tells what the clocks of the listeners show. Returns 0 if it is not a
+// valid time.
+time_t timePoint(const uint8_t* data, size_t len) {
+    if (len < 4) return 0;
+    const uint32_t v = static_cast<uint32_t>(data[0]) << 24 | static_cast<uint32_t>(data[1]) << 16 |
+                       static_cast<uint32_t>(data[2]) << 8 | data[3];
+    const uint32_t mjd = v >> 14 & 0x1FFFF, hours = v >> 6 & 0x1F, minutes = v & 0x3F;
+    constexpr uint32_t MJD_1970 = 40587;
+    if (mjd < MJD_1970 || hours > 23 || minutes > 59) return 0;
+    const uint32_t seconds = (v & 0x800) && len >= 6 ? data[4] >> 2 : 0;
+    return static_cast<time_t>(mjd - MJD_1970) * 86400 + hours * 3600 + minutes * 60 + (seconds < 60 ? seconds : 0);
+}
+
+// Adds the service that this name means here, if it has a service id of 16 bits
+void addService(std::vector<uint16_t>& services, const SpiEnsemble& ensemble, const SpiBearer& bearer) {
+    if (bearer.sid > 0xFFFF || !ensemble.means(bearer) || services.size() >= MAX_SERVICES) return;
+    const uint16_t sid = static_cast<uint16_t>(bearer.sid);
+    if (std::find(services.begin(), services.end(), sid) == services.end()) services.push_back(sid);
+}
+
+struct Programme {
+    EpgEvent event;
+    std::vector<uint16_t> services;   // it is only for these services of the schedule; empty: for all
 };
 
-// Token bytes per ETSI TS 102 371: 0x01-0x08, 0x0b, 0x0c, 0x0e-0x13
-// NOT tokens: 0x00, 0x09 (tab), 0x0a (newline), 0x0d (CR)
-static inline bool isTokenByte(uint8_t b) {
-    // Tokens: 1-8, 11, 12, 14-19
-    if (b >= 1 && b <= 8) return true;
-    if (b == 11 || b == 12) return true;
-    if (b >= 14 && b <= 19) return true;
-    return false;
-}
+struct Schedule {
+    bool names_services{false};       // whether it says which services it is for
+    std::vector<uint16_t> services;   // those of them that this ensemble has
+    time_t from{0}, until{0};
+    std::vector<Programme> programmes;
+};
 
-// Get bits value from byte array (MSB first)
-static uint32_t getBitsValue(const uint8_t* data, size_t start_bit, size_t num_bits) {
-    uint32_t value = 0;
-    for (size_t i = 0; i < num_bits; i++) {
-        size_t bit_pos = start_bit + i;
-        size_t byte_idx = bit_pos / 8;
-        size_t bit_idx = 7 - (bit_pos % 8);  // MSB first
-        uint8_t bit = (data[byte_idx] >> bit_idx) & 1;
-        value = (value << 1) | bit;
-    }
-    return value;
-}
+// Reads the elements of a file. An element that is cut off is read as far as it goes.
+class FileReader {
+public:
+    explicit FileReader(const SpiEnsemble& ensemble) : ensemble_(ensemble) {}
 
-// Convert MJD (Modified Julian Date) to Unix timestamp
-static time_t mjdToUnix(uint32_t mjd) {
-    // MJD 40587 = Unix epoch (January 1, 1970)
-    return (static_cast<int64_t>(mjd) - 40587) * 86400;
-}
+    std::string language;
+    std::vector<Schedule> schedules;
 
-EhbParser::EhbParser() = default;
-
-bool EhbParser::parseFilename(const std::string& filename, time_t& base_date, uint16_t& service_id) {
-    // Filename format: w20251220ddf95c0.EHB
-    // w = prefix
-    // 20251220 = date YYYYMMDD
-    // d = delimiter
-    // df95 = service component ID (hex)
-    // c0 = suffix
-    // .EHB = extension
-
-    // Extract just the filename if path is included
-    std::string fname = filename;
-    size_t slash_pos = fname.rfind('/');
-    if (slash_pos != std::string::npos) {
-        fname = fname.substr(slash_pos + 1);
+    bool read(const uint8_t* data, size_t len) {
+        SpiItem epg, e;
+        if (!SpiItems(data, len).next(epg) || epg.tag != TAG_EPG) return false;
+        for (SpiItems items(epg); items.next(e);) {
+            if (e.tag == TAG_TOKEN_TABLE) tokenTable(e);
+            else if (e.tag == TAG_DEFAULT_LANGUAGE) defaultLanguage(e);
+            else if (e.tag == TAG_SCHEDULE && schedules.size() < MAX_SERVICES) schedule(e);
+        }
+        return true;
     }
 
-    if (fname.length() < 17) return false;
-    if (fname[0] != 'w') return false;
-
-    // Parse date
-    int year = 0, month = 0, day = 0;
-    if (sscanf(fname.c_str() + 1, "%4d%2d%2d", &year, &month, &day) != 3) {
-        return false;
+private:
+    // A tag, a length - always one byte here - and the string
+    void tokenTable(const SpiItem& table) {
+        for (size_t pos = 0; pos + 2 <= table.len;) {
+            const uint8_t token = table.data[pos];
+            const size_t size = table.data[pos + 1];
+            pos += 2;
+            if (size > table.len - pos) break;
+            tokens_[token].assign(reinterpret_cast<const char*>(table.data + pos), size);
+            pos += size;
+        }
     }
 
-    // Convert to time_t (midnight of that day, UTC)
+    void defaultLanguage(const SpiItem& e) {
+        std::string code(reinterpret_cast<const char*>(e.data), e.len);
+        if (code.size() != 2 && code.size() != 3) return;
+        for (char& c : code) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c < 'a' || c > 'z') return;
+        }
+        language = code;
+    }
+
+    void schedule(const SpiItem& element) {
+        Schedule s;
+        SpiItem e;
+        for (SpiItems items(element); items.next(e);) {
+            if (e.tag == TAG_SCOPE) scope(e, s);
+            else if (e.tag == TAG_PROGRAMME) programme(e, s);
+        }
+        schedules.push_back(std::move(s));
+    }
+
+    void scope(const SpiItem& element, Schedule& s) {
+        SpiItem e, id;
+        for (SpiItems items(element); items.next(e);) {
+            if (e.tag == ATTR_SCOPE_START) s.from = timePoint(e.data, e.len);
+            else if (e.tag == ATTR_SCOPE_STOP) s.until = timePoint(e.data, e.len);
+            else if (e.tag == TAG_SERVICE_SCOPE) {
+                SpiBearer bearer;
+                for (SpiItems ids(e); ids.next(id);) {
+                    if (id.tag != ATTR_ID || !readSpiBearer(id.data, id.len, bearer)) continue;
+                    s.names_services = true;
+                    addService(s.services, ensemble_, bearer);
+                }
+            }
+        }
+    }
+
+    void programme(const SpiItem& element, Schedule& s) {
+        // The longest name and the longest description there are; of several
+        // of the same kind (in other languages) the first one
+        EpgEvent event;
+        uint8_t name = 0, description = 0;
+        SpiItem e, f;
+        std::vector<Programme> times;
+        for (SpiItems items(element); items.next(e);) {
+            if (e.tag == TAG_SHORT_NAME || e.tag == TAG_MEDIUM_NAME || e.tag == TAG_LONG_NAME) {
+                take(e, event.title, name);
+            } else if (e.tag == TAG_MEDIA_DESCRIPTION) {
+                for (SpiItems parts(e); parts.next(f);) {
+                    if (f.tag == TAG_SHORT_DESCRIPTION || f.tag == TAG_LONG_DESCRIPTION) take(f, event.description, description);
+                }
+            } else if (e.tag == TAG_LOCATION) {
+                location(e, times);
+            } else if (e.tag == ATTR_SHORT_ID && e.len >= 3) {
+                event.event_id = static_cast<uint32_t>(e.data[0]) << 16 | static_cast<uint32_t>(e.data[1]) << 8 | e.data[2];
+            }
+        }
+        for (Programme& p : times) {
+            if (events_ >= MAX_EVENTS) return;
+            // (the texts of a repeat count like those of any other programme)
+            texts_ += event.title.size() + event.description.size();
+            if (texts_ > MAX_TEXTS) return;
+            events_++;
+            p.event.title = event.title;
+            p.event.description = event.description;
+            p.event.event_id = event.event_id;
+            s.programmes.push_back(std::move(p));
+        }
+    }
+
+    // Takes the text of the element if it is of a better kind than the one that
+    // is there. (The tags are in the order of their length.)
+    void take(const SpiItem& element, std::string& out, uint8_t& kind) {
+        if (element.tag <= kind) return;
+        std::string s = text(element);
+        if (s.empty()) return;
+        out = std::move(s);
+        kind = element.tag;
+    }
+
+    // The times of a location. It can name services; then it is only for them.
+    void location(const SpiItem& element, std::vector<Programme>& times) {
+        bool limited = false;
+        std::vector<uint16_t> services;
+        std::vector<EpgEvent> events;
+        SpiItem e, a;
+        for (SpiItems items(element); items.next(e);) {
+            if (e.tag == TAG_TIME) {
+                EpgEvent event;
+                for (SpiItems attributes(e); attributes.next(a);) {
+                    if (a.tag == ATTR_TIME) event.start_time = timePoint(a.data, a.len);
+                    else if (a.tag == ATTR_DURATION && a.len >= 2) event.duration_seconds = static_cast<uint32_t>(a.data[0] << 8 | a.data[1]);
+                }
+                if (event.duration_seconds == 0) event.duration_seconds = DURATION_NOT_SAID;
+                else if (event.duration_seconds >= DURATION_LONGEST) event.duration_seconds = EpgEvent::OPEN_END;
+                if (event.start_time > 0 && events.size() < MAX_EVENTS) events.push_back(event);
+            } else if (e.tag == TAG_LOCATION_BEARER) {
+                SpiBearer bearer;
+                for (SpiItems attributes(e); attributes.next(a);) {
+                    if (a.tag != ATTR_ID || !readSpiBearer(a.data, a.len, bearer)) continue;
+                    limited = true;
+                    addService(services, ensemble_, bearer);
+                }
+            }
+        }
+        if (limited && services.empty()) return;
+        for (EpgEvent& event : events) {
+            if (times.size() < MAX_EVENTS) times.push_back({std::move(event), services});
+        }
+    }
+
+    // The text of a name or a description: its language may come first, and
+    // the text itself is a CDATA section
+    std::string text(const SpiItem& element) {
+        const uint8_t* data = element.data;
+        size_t len = element.len;
+        SpiItem e;
+        if (len && data[0] == ATTR_LANGUAGE) {
+            if (!SpiItems(data, len).next(e)) return {};
+            len -= static_cast<size_t>(e.data - data) + e.len;
+            data = e.data + e.len;
+        }
+        if (len && data[0] == TAG_CDATA) {
+            if (!SpiItems(data, len).next(e)) return {};
+            data = e.data;
+            len = e.len;
+        }
+        std::string out;
+        for (size_t i = 0; i < len && data[i] && out.size() < MAX_TEXT; i++) {
+            if (!isToken(data[i])) {
+                out += static_cast<char>(data[i]);
+                continue;
+            }
+            const auto token = tokens_.find(data[i]);
+            if (token != tokens_.end()) out += token->second;
+        }
+        return out;
+    }
+
+    const SpiEnsemble ensemble_;
+    std::map<uint8_t, std::string> tokens_;
+    size_t events_{0};
+    size_t texts_{0};
+};
+
+// Encoders of the first years named the service only in the name of the file:
+// "w20251220ddf95c0.EHB" is what service DF95 broadcasts on 20 December 2025
+bool readFilename(const std::string& name, time_t& day, uint16_t& sid) {
+    const size_t slash = name.rfind('/');
+    const std::string file = slash == std::string::npos ? name : name.substr(slash + 1);
+    if (file.size() < 14 || file[0] != 'w' || file[9] != 'd') return false;
+    int digits[8];
+    for (size_t i = 0; i < 8; i++) {
+        if (file[1 + i] < '0' || file[1 + i] > '9') return false;
+        digits[i] = file[1 + i] - '0';
+    }
+    unsigned id = 0;
+    for (size_t i = 10; i < 14; i++) {
+        const char c = file[i];
+        unsigned v = 0;
+        if (c >= '0' && c <= '9') v = static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') v = static_cast<unsigned>(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F') v = static_cast<unsigned>(c - 'A') + 10;
+        else return false;
+        id = id << 4 | v;
+    }
     struct tm tm = {};
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = 0;
-    tm.tm_min = 0;
-    tm.tm_sec = 0;
-    tm.tm_isdst = 0;
-    base_date = timegm(&tm);  // UTC
-
-    // Parse service ID (after 'd' at position 9)
-    if (fname[9] != 'd') return false;
-
-    char hex_str[5] = {};
-    strncpy(hex_str, fname.c_str() + 10, 4);
-    service_id = static_cast<uint16_t>(strtol(hex_str, nullptr, 16));
-
+    tm.tm_year = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3] - 1900;
+    tm.tm_mon = digits[4] * 10 + digits[5] - 1;
+    tm.tm_mday = digits[6] * 10 + digits[7];
+    day = timegm(&tm);
+    sid = static_cast<uint16_t>(id);
     return true;
 }
 
-bool EhbParser::parseStringTable(const uint8_t* data, size_t len, size_t& end_offset) {
-    // This is called for TAG_TOKEN_TABLE (0x04)
-    // The data pointer is already positioned after the tag+length header
-    // Each entry: tag(1 byte) + length field + string data
-
-    string_table_.clear();
-    size_t pos = 0;
-
-    while (pos < len) {
-        if (pos + 2 > len) break;
-
-        uint8_t tag = data[pos];
-
-        // End condition: tag >= 0x20 typically means we've left the token table
-        if (tag >= 0x20 && tag != 0xFE && tag != 0xFF) break;
-
-        // Parse length field
-        size_t length = 0;
-        size_t header_len = 2;
-        uint8_t len_byte = data[pos + 1];
-
-        if (len_byte == 0xFE && pos + 4 <= len) {
-            length = (data[pos + 2] << 8) | data[pos + 3];
-            header_len = 4;
-        } else if (len_byte == 0xFF && pos + 5 <= len) {
-            length = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            header_len = 5;
-        } else {
-            length = len_byte;
-        }
-
-        if (pos + header_len + length > len) break;
-
-        // Store string if valid token index (1-19); a token stands for a
-        // short string
-        if (tag >= 1 && tag <= 19 && length <= MAX_TOKEN) {
-            std::string s(reinterpret_cast<const char*>(data + pos + header_len), length);
-            string_table_[tag] = s;
-        }
-
-        pos += header_len + length;
-    }
-
-    end_offset = pos;
-    return !string_table_.empty();
-}
-
-std::string EhbParser::decodeTokenString(const uint8_t* data, size_t len) {
-    std::string result;
-    if (expanded_ > MAX_EXPANDED) return result;
-    len = std::min(len, MAX_TEXT);
-    result.reserve(len * 2);
-
-    for (size_t i = 0; i < len; i++) {
-        uint8_t byte = data[i];
-
-        if (isTokenByte(byte)) {
-            // Token reference - look up in string table
-            auto it = string_table_.find(byte);
-            if (it != string_table_.end() && result.size() + it->second.size() <= MAX_TEXT) {
-                result += it->second;
-            }
-            // If not found, skip silently
-        } else if (byte == 0x00) {
-            // Null terminator - end of string
-            break;
-        } else {
-            // Regular character (including 0x09 tab, 0x0a newline, 0x0d CR)
-            result += static_cast<char>(byte);
-        }
-    }
-
-    expanded_ += result.size();
-    return result;
-}
-
-std::string EhbParser::expandTokens(const std::string& text) {
-    std::string result;
-    if (expanded_ > MAX_EXPANDED) return result;
-    result.reserve(std::min(text.size(), MAX_TEXT) * 2);
-
-    for (unsigned char c : text) {
-        if (result.size() >= MAX_TEXT) break;
-        if (isTokenByte(c)) {
-            auto it = string_table_.find(c);
-            if (it != string_table_.end() && result.size() + it->second.size() <= MAX_TEXT) {
-                result += it->second;
-            }
-        } else if (c != 0x00) {
-            // Keep all characters including newlines, tabs, CR
-            result += static_cast<char>(c);
-        }
-    }
-    expanded_ += result.size();
-    return result;
-}
-
-// Parse time point per ETSI TS 102 371 section 4.7.4
-// Bit structure:
-// - bit 0: RFA (reserved)
-// - bits 1-17: MJD (17 bits)
-// - bit 18: RFA
-// - bit 19: LTO flag (if set, last 6 bits contain timezone offset)
-// - bit 20: UTC flag (0=short form, 1=long form with seconds)
-// - bits 21-25: hours (5 bits)
-// - bits 26-31: minutes (6 bits)
-// - If UTC flag=1: bits 32-37: seconds (6 bits)
-// - If LTO flag=1: last 6 bits = sign (1 bit) + half-hours (5 bits)
-void EhbParser::parseTimePoint(const uint8_t* data, size_t len, time_t& result) {
-    if (len < 4) return;
-
-    // Convert to bits for easier extraction
-    size_t total_bits = len * 8;
-
-    // Extract MJD from bits 1-17 (17 bits)
-    uint32_t mjd = getBitsValue(data, 1, 17);
-
-    // Get base date from MJD
-    time_t base_date = mjdToUnix(mjd);
-
-    // Extract flags
-    bool utc_flag = (total_bits > 20) ? ((data[2] >> 3) & 1) : false;
-
-    // Extract time fields
-    uint32_t hours = getBitsValue(data, 21, 5);
-    uint32_t minutes = getBitsValue(data, 26, 6);
-
-    // Long form includes seconds
-    uint32_t seconds = 0;
-    if (utc_flag && total_bits >= 38) {
-        seconds = getBitsValue(data, 32, 6);
-    }
-
-    // LTO (Local Time Offset) is present but we store UTC for EIT compatibility
-    // The time in the binary data is UTC, LTO is just metadata about the local timezone
-    // We ignore LTO here - times are stored as UTC
-
-    result = base_date + hours * 3600 + minutes * 60 + seconds;
-}
+} // namespace
 
 bool EhbParser::parse(const std::string& filename, const uint8_t* data, size_t len) {
-    last_schedule_ = ServiceSchedule();
-    string_table_.clear();
-    expanded_ = 0;
-
-    if (len < 4 || len > MAX_FILE) return false;
-
-    // Parse filename for date and service ID
-    time_t base_date = 0;
-    uint16_t service_id = 0;
-    parseFilename(filename, base_date, service_id);
-
-    last_schedule_.base_date = base_date;
-    last_schedule_.service_id = service_id;
-
-    // All EHB files are ETSI TS 102 371 format
-    // TAG_EPG (0x02) = schedule data, TAG_SERVICE_INFO (0x03) = service info
-    return parseEtsiFormat(filename, data, len);
+    MOTHeaderInfo header;
+    header.content_name = filename;
+    return parse(header, data, len);
 }
 
-// Parse standard ETSI TS 102 371 TLV format
-bool EhbParser::parseEtsiFormat(const std::string& /*filename*/, const uint8_t* data, size_t len) {
-    size_t pos = 0;
+bool EhbParser::parse(const MOTHeaderInfo& header, const uint8_t* data, size_t len) {
+    const SpiEnsemble ensemble{ecc_, eid_};
+    FileReader file(ensemble);
+    if (!data || len > MAX_FILE || !file.read(data, len)) return false;
 
-    // Check top-level tag
-    uint8_t top_tag = data[pos];
-    if (top_tag != TAG_EPG && top_tag != TAG_SERVICE_INFO) {
-        return false;
-    }
-
-    // Parse length field
-    size_t content_len = 0;
-    size_t header_len = 2;
-    uint8_t len_byte = data[pos + 1];
-
-    if (len_byte == 0xFE && pos + 4 <= len) {
-        content_len = (data[pos + 2] << 8) | data[pos + 3];
-        header_len = 4;
-    } else if (len_byte == 0xFF && pos + 5 <= len) {
-        content_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-        header_len = 5;
-    } else {
-        content_len = len_byte;
-    }
-
-    size_t end_pos = pos + header_len + content_len;
-    if (end_pos > len) end_pos = len;
-
-    pos += header_len;
-
-    // Parse child elements
-    while (pos < end_pos) {
-        if (pos + 2 > end_pos) break;
-
-        uint8_t tag = data[pos];
-
-        // Parse element length
-        size_t elem_len = 0;
-        size_t elem_header = 2;
-        uint8_t elem_len_byte = data[pos + 1];
-
-        if (elem_len_byte == 0xFE && pos + 4 <= end_pos) {
-            elem_len = (data[pos + 2] << 8) | data[pos + 3];
-            elem_header = 4;
-        } else if (elem_len_byte == 0xFF && pos + 5 <= end_pos) {
-            elem_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            elem_header = 5;
-        } else {
-            elem_len = elem_len_byte;
-        }
-
-        size_t elem_end = pos + elem_header + elem_len;
-        if (elem_end > end_pos) elem_end = end_pos;
-
-        const uint8_t* elem_data = data + pos + elem_header;
-        size_t elem_data_len = elem_end - pos - elem_header;
-
-        switch (tag) {
-            case TAG_TOKEN_TABLE: {
-                size_t dummy = 0;
-                parseStringTable(elem_data, elem_data_len, dummy);
-                break;
+    // What the header says about the file as a whole
+    bool names_services = false;
+    std::vector<uint16_t> services;
+    time_t from = 0, until = 0;
+    if (header.content_type == CONTENT_TYPE_GUIDE) {
+        for (const auto& [id, value] : header.parameters) {
+            if (id == PARAM_SCOPE_START) from = timePoint(value.data(), value.size());
+            else if (id == PARAM_SCOPE_END) until = timePoint(value.data(), value.size());
+            else if (id == PARAM_SCOPE_ID) {
+                // One service, or several in a row
+                SpiBearer bearer;
+                for (size_t pos = 0; const size_t n = readSpiBearer(value.data() + pos, value.size() - pos, bearer); pos += n) {
+                    names_services = true;
+                    addService(services, ensemble, bearer);
+                }
             }
-            case TAG_DEFAULT_LANGUAGE: {
-                // the language of the texts of this file, as two or three
-                // letters (ISO 639), e.g. "de"
-                std::string lang(reinterpret_cast<const char*>(elem_data), elem_data_len);
-                bool letters = lang.size() == 2 || lang.size() == 3;
-                for (char& c : lang) {
-                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                    if (c < 'a' || c > 'z') letters = false;
+        }
+    }
+    time_t day = 0;
+    uint16_t sid = 0;
+    if (readFilename(header.content_name, day, sid) && !names_services) {
+        names_services = true;
+        services.push_back(sid);
+    }
+
+    // A schedule that names no services is for those of the header - unless
+    // there are several of both and nothing tells which belongs to which
+    std::vector<Schedule> found;
+    for (Schedule& s : file.schedules) {
+        if (!s.names_services && (file.schedules.size() == 1 || services.size() == 1)) {
+            s.names_services = names_services;
+            s.services = services;
+        }
+        if (!s.names_services) {
+            LOG_DEBUG(EPG, "\"" << header.content_name << "\" does not say which service it is about");
+            continue;
+        }
+        if (s.services.empty()) continue;   // they are all in other ensembles
+        if (!s.from) s.from = from;
+        if (!s.until) s.until = until;
+        // A service may have its programmes in several schedules
+        const auto same = std::find_if(found.begin(), found.end(), [&](const Schedule& f) {
+            return f.services == s.services && f.from == s.from && f.until == s.until;
+        });
+        if (same == found.end()) {
+            found.push_back(std::move(s));
+        } else {
+            same->programmes.insert(same->programmes.end(), std::make_move_iterator(s.programmes.begin()),
+                                    std::make_move_iterator(s.programmes.end()));
+        }
+    }
+
+    bool any = false;
+    for (const Schedule& s : found) {
+        // A schedule without programmes cancels what was there, provided that it names a period
+        if (s.programmes.empty() && (!s.from || s.until <= s.from)) continue;
+        for (const uint16_t service : s.services) {
+            last_schedule_ = ServiceSchedule{};
+            last_schedule_.service_id = service;
+            last_schedule_.base_date = day;
+            last_schedule_.language = file.language;
+            last_schedule_.scope_start = s.from;
+            last_schedule_.scope_end = s.until;
+            for (const Programme& p : s.programmes) {
+                if (p.services.empty() || std::find(p.services.begin(), p.services.end(), service) != p.services.end()) {
+                    last_schedule_.events.push_back(p.event);
                 }
-                if (letters) last_schedule_.language = lang;
-                break;
             }
-            case TAG_SCHEDULE:
-                parseScheduleElement(elem_data, elem_data_len);
-                break;
-            case TAG_PROGRAMME_GROUPS:
-                // Skip for now
-                break;
-            default:
-                // Skip unknown elements
-                break;
-        }
-
-        pos = elem_end;
-    }
-
-    // Invoke callback
-    if (schedule_callback_ && !last_schedule_.events.empty()) {
-        schedule_callback_(last_schedule_);
-    }
-
-    return !last_schedule_.events.empty();
-}
-
-// Parse schedule element (0x21)
-void EhbParser::parseScheduleElement(const uint8_t* data, size_t len) {
-    size_t pos = 0;
-
-    while (pos < len) {
-        if (pos + 2 > len) break;
-
-        uint8_t tag = data[pos];
-
-        // Parse element length
-        size_t elem_len = 0;
-        size_t elem_header = 2;
-        uint8_t len_byte = data[pos + 1];
-
-        if (len_byte == 0xFE && pos + 4 <= len) {
-            elem_len = (data[pos + 2] << 8) | data[pos + 3];
-            elem_header = 4;
-        } else if (len_byte == 0xFF && pos + 5 <= len) {
-            elem_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            elem_header = 5;
-        } else {
-            elem_len = len_byte;
-        }
-
-        size_t elem_end = pos + elem_header + elem_len;
-        if (elem_end > len) elem_end = len;
-
-        const uint8_t* elem_data = data + pos + elem_header;
-        size_t elem_data_len = elem_end - pos - elem_header;
-
-        switch (tag) {
-            case TAG_SCOPE:
-                // Could extract scope info here
-                break;
-            case TAG_PROGRAMME:
-                parseProgrammeElement(elem_data, elem_data_len);
-                break;
-            case TAG_MEDIUM_NAME:
-            case TAG_LONG_NAME:
-                // Schedule name - skip for now
-                break;
-            default:
-                // Skip unknown elements
-                break;
-        }
-
-        pos = elem_end;
-    }
-}
-
-// Parse programme element (0x1C)
-void EhbParser::parseProgrammeElement(const uint8_t* data, size_t len) {
-    EpgEvent event;
-    size_t pos = 0;
-
-    while (pos < len) {
-        if (pos + 2 > len) break;
-
-        uint8_t tag = data[pos];
-
-        // Parse element length
-        size_t elem_len = 0;
-        size_t elem_header = 2;
-        uint8_t len_byte = data[pos + 1];
-
-        if (len_byte == 0xFE && pos + 4 <= len) {
-            elem_len = (data[pos + 2] << 8) | data[pos + 3];
-            elem_header = 4;
-        } else if (len_byte == 0xFF && pos + 5 <= len) {
-            elem_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            elem_header = 5;
-        } else {
-            elem_len = len_byte;
-        }
-
-        size_t elem_end = pos + elem_header + elem_len;
-        if (elem_end > len) elem_end = len;
-
-        const uint8_t* elem_data = data + pos + elem_header;
-        size_t elem_data_len = elem_end - pos - elem_header;
-
-        switch (tag) {
-            case TAG_SHORT_NAME:
-            case TAG_MEDIUM_NAME:
-            case TAG_LONG_NAME:
-                // Parse name - prefer longer names
-                if (event.title.empty() || tag == TAG_LONG_NAME) {
-                    event.title = parseStringElement(elem_data, elem_data_len);
-                }
-                break;
-            case TAG_MEDIA_DESCRIPTION:
-                parseMediaDescription(elem_data, elem_data_len, event);
-                break;
-            case TAG_LOCATION:
-                parseLocationElement(elem_data, elem_data_len, event);
-                break;
-            case 0x80:  // id attribute
-                // Event ID string
-                break;
-            case 0x81:  // shortId attribute
-                if (elem_data_len >= 3) {
-                    event.event_id = (elem_data[0] << 16) | (elem_data[1] << 8) | elem_data[2];
-                }
-                break;
-            default:
-                // Skip unknown elements
-                break;
-        }
-
-        pos = elem_end;
-    }
-
-    if (!event.title.empty() || event.start_time > 0) {
-        // Default duration if not set
-        if (event.duration_seconds == 0) {
-            event.duration_seconds = 3600;  // 1 hour default
-        }
-        if (last_schedule_.events.size() < MAX_EVENTS) {
-            last_schedule_.events.push_back(event);
+            if (schedule_callback_) schedule_callback_(last_schedule_);
+            any = true;
         }
     }
-}
-
-// Parse mediaDescription element (0x13)
-void EhbParser::parseMediaDescription(const uint8_t* data, size_t len, EpgEvent& event) {
-    size_t pos = 0;
-
-    while (pos < len) {
-        if (pos + 2 > len) break;
-
-        uint8_t tag = data[pos];
-
-        // Parse element length
-        size_t elem_len = 0;
-        size_t elem_header = 2;
-        uint8_t len_byte = data[pos + 1];
-
-        if (len_byte == 0xFE && pos + 4 <= len) {
-            elem_len = (data[pos + 2] << 8) | data[pos + 3];
-            elem_header = 4;
-        } else if (len_byte == 0xFF && pos + 5 <= len) {
-            elem_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            elem_header = 5;
-        } else {
-            elem_len = len_byte;
-        }
-
-        size_t elem_end = pos + elem_header + elem_len;
-        if (elem_end > len) elem_end = len;
-
-        const uint8_t* elem_data = data + pos + elem_header;
-        size_t elem_data_len = elem_end - pos - elem_header;
-
-        switch (tag) {
-            case TAG_SHORT_DESCRIPTION:
-            case TAG_LONG_DESCRIPTION:
-                // Parse description - prefer longer
-                if (event.description.empty() || tag == TAG_LONG_DESCRIPTION) {
-                    event.description = parseStringElement(elem_data, elem_data_len);
-                }
-                break;
-            default:
-                break;
-        }
-
-        pos = elem_end;
-    }
-}
-
-// Parse location element (0x19)
-void EhbParser::parseLocationElement(const uint8_t* data, size_t len, EpgEvent& event) {
-    size_t pos = 0;
-
-    while (pos < len) {
-        if (pos + 2 > len) break;
-
-        uint8_t tag = data[pos];
-
-        // Parse element length
-        size_t elem_len = 0;
-        size_t elem_header = 2;
-        uint8_t len_byte = data[pos + 1];
-
-        if (len_byte == 0xFE && pos + 4 <= len) {
-            elem_len = (data[pos + 2] << 8) | data[pos + 3];
-            elem_header = 4;
-        } else if (len_byte == 0xFF && pos + 5 <= len) {
-            elem_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            elem_header = 5;
-        } else {
-            elem_len = len_byte;
-        }
-
-        size_t elem_end = pos + elem_header + elem_len;
-        if (elem_end > len) elem_end = len;
-
-        const uint8_t* elem_data = data + pos + elem_header;
-        size_t elem_data_len = elem_end - pos - elem_header;
-
-        if (tag == TAG_TIME) {
-            parseTimeElement(elem_data, elem_data_len, event);
-        }
-
-        pos = elem_end;
-    }
-}
-
-// Parse time element (0x2C)
-void EhbParser::parseTimeElement(const uint8_t* data, size_t len, EpgEvent& event) {
-    size_t pos = 0;
-
-    while (pos < len) {
-        if (pos + 2 > len) break;
-
-        uint8_t tag = data[pos];
-
-        // Parse element length
-        size_t elem_len = 0;
-        size_t elem_header = 2;
-        uint8_t len_byte = data[pos + 1];
-
-        if (len_byte == 0xFE && pos + 4 <= len) {
-            elem_len = (data[pos + 2] << 8) | data[pos + 3];
-            elem_header = 4;
-        } else if (len_byte == 0xFF && pos + 5 <= len) {
-            elem_len = (data[pos + 2] << 16) | (data[pos + 3] << 8) | data[pos + 4];
-            elem_header = 5;
-        } else {
-            elem_len = len_byte;
-        }
-
-        size_t elem_end = pos + elem_header + elem_len;
-        if (elem_end > len) elem_end = len;
-
-        const uint8_t* elem_data = data + pos + elem_header;
-        size_t elem_data_len = elem_end - pos - elem_header;
-
-        switch (tag) {
-            case 0x80:  // time
-                if (elem_data_len >= 4) {
-                    parseTimePoint(elem_data, elem_data_len, event.start_time);
-                }
-                break;
-            case 0x81:  // duration
-                if (elem_data_len >= 2) {
-                    // Duration in seconds (2 bytes big-endian)
-                    uint32_t raw_duration = (elem_data[0] << 8) | elem_data[1];
-                    // DAB EPG binary format uses 16-bit duration (max 65535 seconds = ~18:12)
-                    // Values near max typically mean "all day" - map to 24 hours
-                    if (raw_duration >= 65520) {  // >= 0xFFF0 (~18:12)
-                        event.duration_seconds = 86400;  // 24 hours
-                    } else {
-                        event.duration_seconds = raw_duration;
-                    }
-                }
-                break;
-            default:
-                break;
-        }
-
-        pos = elem_end;
-    }
-}
-
-// Parse string element with optional xml:lang attribute
-std::string EhbParser::parseStringElement(const uint8_t* data, size_t len) {
-    size_t pos = 0;
-
-    // Check for xml:lang attribute (0x80)
-    if (len > 2 && data[0] == 0x80) {
-        uint8_t attr_len = data[1];
-        pos = 2 + attr_len;
-        if (pos >= len) return "";
-    }
-
-    // Check for string prefix (0x01 = length-prefixed string)
-    size_t str_len = len - pos;
-    if (pos < len && data[pos] == 0x01) {
-        pos++;
-        if (pos >= len) return "";
-
-        uint8_t len_byte = data[pos];
-        if (len_byte == 0xFE && pos + 3 <= len) {
-            str_len = (data[pos + 1] << 8) | data[pos + 2];
-            pos += 3;
-        } else if (len_byte == 0xFF && pos + 4 <= len) {
-            str_len = (data[pos + 1] << 16) | (data[pos + 2] << 8) | data[pos + 3];
-            pos += 4;
-        } else {
-            str_len = len_byte;
-            pos++;
-        }
-    }
-
-    if (pos >= len) return "";
-    if (str_len > len - pos) str_len = len - pos;
-
-    // Decode string with token expansion
-    return decodeTokenString(data + pos, str_len);
+    return any;
 }
 
 } // namespace dvbdab

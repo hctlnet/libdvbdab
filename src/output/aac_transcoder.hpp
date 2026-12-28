@@ -17,8 +17,8 @@ namespace dvbdab {
  * on). This decodes the AUs - with faad2, or with the AAC decoder of FFmpeg 9
  * and later, as the build chose (DVBDAB_AAC_DECODER) - and encodes the audio
  * again as AAC-LC with 1024 samples per frame (libavcodec), at the output
- * rate of the subchannel. AUs that were lost become silence of their length:
- * the output runs on in real time.
+ * rate of the subchannel. AUs that were lost or do not decode become silence of
+ * their length: the output runs on in real time.
  *
  * Built only with a decoder and libavcodec (DVBDAB_WITH_TRANSCODE);
  * available() says so.

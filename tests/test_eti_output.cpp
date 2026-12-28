@@ -1,12 +1,12 @@
 // Test full library pipeline: test::MpeIpSource → UdpExtractor → EdiParser → ETI frames
 #include "support/mpe_ip_source.hpp"
 #include "../src/parsers/udp_extractor.hpp"
-#include "../tools/edi_parser.hpp"
+#include "support/edi_parser.hpp"
 #include <iostream>
 #include <fstream>
 #include <arpa/inet.h>
 
-// CRC-16 CCITT (same as in edi_parser.cpp)
+// CRC-16 CCITT
 uint16_t crc16(const uint8_t* data, size_t len) {
     uint16_t crc = 0xFFFF;
     for (size_t i = 0; i < len; ++i) {
@@ -51,7 +51,7 @@ int main(int argc, char* argv[]) {
     int mst_crc_errors = 0;
 
     // ETI frame callback - verify and count frames
-    EdiParser edi_parser([&](const uint8_t* frame, size_t len, uint16_t dflc) {
+    dvbdab::test::EdiParser edi_parser([&](const uint8_t* frame, size_t len, uint16_t dflc) {
         // Check size
         if (len != 6144) {
             size_errors++;

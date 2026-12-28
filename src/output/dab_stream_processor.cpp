@@ -8,6 +8,17 @@
 
 namespace dvbdab {
 
+namespace {
+
+constexpr uint8_t XPAD_MOT = 12;   // the X-PAD application type for MOT (EN 300 401, table 27)
+
+// What the MOT decoders of an X-PAD may hold: a slide has a few hundred KB at
+// most, and the guide of a station is much smaller than that of an ensemble
+constexpr size_t MAX_SLIDES = 1024 * 1024;
+constexpr size_t MAX_XPAD_GUIDE = 2 * 1024 * 1024;
+
+} // namespace
+
 DabStreamProcessor::DabStreamProcessor() : logos_([this](uint16_t sid) { return findService(sid) != nullptr; }) {
     ehb_parser_.setScheduleCallback([this](const ServiceSchedule& schedule) {
         onScheduleParsed(schedule);
@@ -20,6 +31,8 @@ EpgSchedule DabStreamProcessor::convertSchedule(const ServiceSchedule& schedule)
     epg_schedule.service_name = schedule.service_name;
     epg_schedule.last_update = time(nullptr);
     epg_schedule.language = schedule.language;
+    epg_schedule.scope_start = schedule.scope_start;
+    epg_schedule.scope_end = schedule.scope_end;
 
     for (const auto& event : schedule.events) {
         EpgProgramme prog;
@@ -27,7 +40,8 @@ EpgSchedule DabStreamProcessor::convertSchedule(const ServiceSchedule& schedule)
         prog.name = event.title;
         prog.description = event.description;
         prog.start_time = event.start_time;
-        prog.duration_seconds = event.duration_seconds;
+        prog.duration_seconds = static_cast<int>(event.duration_seconds);
+        prog.open_end = event.duration_seconds >= EpgEvent::OPEN_END;
         epg_schedule.programmes.push_back(prog);
     }
     return epg_schedule;
@@ -41,26 +55,20 @@ void DabStreamProcessor::onScheduleParsed(const ServiceSchedule& schedule) {
         external_schedule_callback_(schedule);
     }
 
-    EpgSchedule epg_schedule = convertSchedule(schedule);
-
-    if (muxer_configured_) {
-        muxer_.updateSchedule(schedule.service_id, epg_schedule);
-    } else {
-        // Buffer for later - merge events if we already have data for this service
-        auto& existing = early_schedules_[schedule.service_id];
-        if (existing.programmes.empty()) {
-            existing = epg_schedule;
-        } else {
-            // Append new events
-            for (const auto& prog : epg_schedule.programmes) {
-                existing.programmes.push_back(prog);
-            }
-        }
-    }
+    muxer_.updateSchedule(schedule.service_id, convertSchedule(schedule));
 }
 
 void DabStreamProcessor::setEnsemble(uint16_t eid, const std::string& name, const std::string& provider) {
     muxer_.setEnsemble(eid, name, provider);
+}
+
+void DabStreamProcessor::setEnsembleId(uint8_t ecc, uint16_t eid) {
+    if (ecc == ecc_ && eid == eid_) return;
+    ecc_ = ecc;
+    eid_ = eid;
+    ehb_parser_.setEnsemble(ecc, eid);
+    files_read_.clear();   // (which services of this ensemble they are about may have changed)
+    logos_.setEnsemble(ecc, eid);
 }
 
 void DabStreamProcessor::setAacOutput(int mode) {
@@ -164,9 +172,10 @@ void DabStreamProcessor::addService(const TsService& service) {
     }
     services_.push_back(svc);
     muxer_.addService(svc);
-    muxer_.setProgrammeType(svc.sid, svc.rds_pty);
-    updateTraffic();
-    logos_.serviceAdded(svc.sid);
+    updateRds();
+    logos_.serviceAdded();
+    files_read_.clear();   // (what they say about this service was left out so far)
+    data_subchannels_.erase(svc.subchannel_id);
 }
 
 void DabStreamProcessor::removeService(uint16_t sid) {
@@ -179,6 +188,7 @@ void DabStreamProcessor::removeService(uint16_t sid) {
         else attachXpadSpi(subch);   // (it goes on for the others)
     }
     muxer_.removeService(sid);
+    updateRds();   // (its RDS stream may belong to another service now)
 }
 
 bool DabStreamProcessor::isStarted(uint8_t subchannel_id) const {
@@ -235,8 +245,6 @@ void DabStreamProcessor::startService(uint8_t subchannel_id) {
     if (svc.dabplus && !sub.dabplus) startDabPlus(subchannel_id, sub, svc);
     else if (!svc.dabplus && !sub.mp2) startMp2(subchannel_id, sub, svc);
     attachXpadSpi(subchannel_id);
-
-    muxer_configured_ = true;
 }
 
 void DabStreamProcessor::startDabPlus(uint8_t subchannel_id, Subchannel& sub, const TsService& svc) {
@@ -257,7 +265,8 @@ void DabStreamProcessor::startDabPlus(uint8_t subchannel_id, Subchannel& sub, co
         if (aac_output_ == 2) {
             AacTranscoder* t = subchannels_[subchannel_id].transcoder.get();
             if (t) t->feed(data, len, au_slot, dec->getParams());
-            else muxer_.tick(90000 + au_slot * dec->getRealAuDuration90k());
+            else if (const uint16_t* sid = firstService(subchannel_id))
+                muxer_.tick(*sid, 90000 + au_slot * dec->getRealAuDuration90k());
             return;
         }
 
@@ -324,8 +333,10 @@ void DabStreamProcessor::onDLPlus(uint8_t subchannel_id, const std::string& text
     if (it == subchannels_.end()) return;
     const uint16_t sid = it->second.sids.front();
     std::ostringstream o;
-    for (const auto& t : tags)
-        o << " " << dlPlusContentTypeToString(t.content_type) << "=\"" << t.extract(text) << "\"";
+    for (const auto& t : tags) {
+        if (t.content_type == DLPlusContentType::DUMMY) o << " no tags";
+        else o << " " << dlPlusContentTypeToString(t.content_type) << "=\"" << t.extract(text) << "\"";
+    }
     if (o.str() != it->second.last_dlplus) {
         it->second.last_dlplus = o.str();
         LOG_DEBUG(DABPLUS, "DL Plus of service 0x" << std::hex << sid << std::dec << ":" << o.str());
@@ -345,7 +356,7 @@ void DabStreamProcessor::onDLPlus(uint8_t subchannel_id, const std::string& text
 std::function<void(const uint8_t*, size_t)> DabStreamProcessor::makeSlides(uint8_t subchannel_id) {
     Subchannel& sub = subchannels_[subchannel_id];
     if (!findService(sub.sids.front())->rds_pid && !slide_callback_) return nullptr;
-    sub.slides = std::make_unique<PacketDecoder>();
+    sub.slides = std::make_unique<PacketDecoder>(MAX_SLIDES);
     PacketDecoder* m = sub.slides.get();
     m->setMotCallback([this, subchannel_id](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len) {
         onSlide(subchannel_id, tid, hdr, data, len);
@@ -391,21 +402,25 @@ void DabStreamProcessor::updateServiceAnnouncements(uint16_t sid, uint16_t suppo
         s.announcement_clusters = clusters;
         changed = true;
     }
-    if (changed) updateTraffic();
+    if (changed) updateRds();
 }
 
 void DabStreamProcessor::setAnnouncements(const std::vector<DABAnnouncement>& list) {
     announcements_ = list;
-    updateTraffic();
+    updateRds();
 }
 
+// What RDS can only say once per programme: the programme type, and the traffic
+// announcements. (The muxer sends those of the first of the services that share
+// a subchannel, and only when they are new.)
+//
 // Traffic announcements (EN 300 401 clause 8.1.6; TS 101 756 table 14: ASu
 // and ASw bit 1, road traffic flash) as RDS TP and TA: TP - the service may
 // be interrupted by them (FIG 0/18) or carries one now; TA - its audio
 // carries one now (FIG 0/19 names its subchannel). A service that one in
 // its cluster may interrupt, carried by another service, has the PI of that
 // one with TA(ON) (EON, group 14B): a receiver can switch over for it.
-void DabStreamProcessor::updateTraffic() {
+void DabStreamProcessor::updateRds() {
     constexpr uint16_t ROAD_TRAFFIC = 1u << 1;
     for (const auto& svc : services_) {
         bool ta = false;
@@ -427,14 +442,18 @@ void DabStreamProcessor::updateTraffic() {
         muxer_.setTraffic(svc.sid, tp, ta);
         if (ta) other.clear();   // (it carries one itself)
         muxer_.setOtherTraffic(svc.sid, other);
+        muxer_.setProgrammeType(svc.sid, svc.rds_pty);
     }
 }
 
 void DabStreamProcessor::updateServicePty(uint16_t sid, uint8_t pty) {
+    bool changed = false;
     for (auto& s : services_) {
-        if (s.sid == sid) s.rds_pty = pty;
+        if (s.sid != sid || s.rds_pty == pty) continue;
+        s.rds_pty = pty;
+        changed = true;
     }
-    muxer_.setProgrammeType(sid, pty);
+    if (changed) updateRds();
 }
 
 void DabStreamProcessor::updateServiceXpadSpi(uint16_t sid, uint8_t type) {
@@ -446,7 +465,9 @@ void DabStreamProcessor::updateServiceXpadSpi(uint16_t sid, uint8_t type) {
 }
 
 // The programme guide in the X-PAD of an audio service that is started: its
-// data groups go through a MOT decoder of their own to the programme guide
+// data groups go through a MOT decoder of their own to the programme guide. If
+// it uses the application type for MOT, there is no slideshow: its slides
+// would be the logos of the guide.
 void DabStreamProcessor::attachXpadSpi(uint8_t subchannel_id) {
     auto it = subchannels_.find(subchannel_id);
     if (it == subchannels_.end() || !it->second.started()) return;
@@ -457,36 +478,31 @@ void DabStreamProcessor::attachXpadSpi(uint8_t subchannel_id) {
     }
     if (type == sub.guide_type) return;
     auto set = [&](uint8_t t, std::function<void(const uint8_t*, size_t)> cb) {
-        if (sub.dabplus) sub.dabplus->setAppDataGroupCallback(t, std::move(cb));
-        else sub.mp2->setAppDataGroupCallback(t, std::move(cb));
+        if (t == XPAD_MOT) {
+            if (sub.dabplus) sub.dabplus->setMotDataGroupCallback(std::move(cb));
+            else sub.mp2->setMotDataGroupCallback(std::move(cb));
+        } else {
+            if (sub.dabplus) sub.dabplus->setAppDataGroupCallback(t, std::move(cb));
+            else sub.mp2->setAppDataGroupCallback(t, std::move(cb));
+        }
     };
-    if (sub.guide_type) set(sub.guide_type, nullptr);
+    if (sub.guide_type) set(sub.guide_type, sub.guide_type == XPAD_MOT ? makeSlides(subchannel_id) : nullptr);
     sub.guide.reset();
     sub.guide_type = type;
     if (!type) return;
-    sub.guide = std::make_unique<PacketDecoder>();
+    sub.guide = std::make_unique<PacketDecoder>(MAX_XPAD_GUIDE);
     uint32_t source = 0x100u + subchannel_id;
     sub.guide->setMotCallback([this, source](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* data, size_t len) {
         onMotObject(source, tid, hdr, data, len);
     });
     PacketDecoder* m = sub.guide.get();
     set(type, [m](const uint8_t* data, size_t len) { m->feedDataGroup(data, len); });
+    if (type == XPAD_MOT) sub.slides.reset();
 }
 
 void DabStreamProcessor::startAllServices() {
     for (const auto& svc : services_) {
         startService(svc.subchannel_id);   // (once for services that share it)
-    }
-    // Flush any early schedules now that muxer is configured
-    flushEarlySchedules();
-}
-
-void DabStreamProcessor::flushEarlySchedules() {
-    if (!early_schedules_.empty() && muxer_configured_) {
-        for (const auto& [sid, schedule] : early_schedules_) {
-            muxer_.updateSchedule(sid, schedule);
-        }
-        early_schedules_.clear();
     }
 }
 
@@ -504,9 +520,8 @@ void DabStreamProcessor::updateServiceInfo(uint16_t sid, const std::string& lang
     muxer_.updateServiceInfo(sid, language, content);
 }
 
-// A complete object of the MOT carousel of a data service: the files of
-// the programme guide (SPI) - schedules (.EHB), its service information and
-// the images that names
+// A complete object of a MOT carousel: a file of the programme guide, or an
+// image, which may be the logo of a service
 void DabStreamProcessor::onMotObject(uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
                                      size_t file_len) {
     onMotObject(0, tid, hdr, file_data, file_len);
@@ -514,31 +529,60 @@ void DabStreamProcessor::onMotObject(uint16_t tid, const MOTHeaderInfo& hdr, con
 
 void DabStreamProcessor::onMotObject(uint32_t source, uint16_t tid, const MOTHeaderInfo& hdr,
                                      const uint8_t* file_data, size_t file_len) {
-    uint64_t key = static_cast<uint64_t>(source) << 16 | tid;
+    const uint32_t carousel = source << 10 | hdr.packet_address;
+    const uint64_t key = static_cast<uint64_t>(carousel) << 16 | tid;
     // every object once (by its carousel and transport id), to see what a data service carries
     if (mot_objects_seen_.size() < 4096 && mot_objects_seen_.insert(key).second) {
-        LOG_DEBUG(MOT, "object 0x" << std::hex << tid << " of carousel 0x" << source << std::dec << ": \""
+        LOG_DEBUG(MOT, "object 0x" << std::hex << tid << " of carousel 0x" << carousel << std::dec << ": \""
                   << hdr.content_name
                   << "\", content type " << static_cast<int>(hdr.content_type) << "/"
-                  << static_cast<int>(hdr.content_subtype) << ", " << file_len << " bytes"
-                  << (file_len >= 2 && file_data[0] == 0x1F && file_data[1] == 0x8B ? " (gzip)" : ""));
+                  << static_cast<int>(hdr.content_subtype) << ", " << file_len << " bytes");
     }
-    // of the programme guide (SPI): its service information
-    // (content type 7/0) and the images it names (type 2)
-    if (hdr.content_type == 7 && hdr.content_subtype == 0) logos_.serviceInformation(source, file_data, file_len);
-    else if (hdr.content_type == 2) logos_.image(source, hdr.content_name, file_data, file_len);
-    if (hdr.content_name.find(".EHB") != std::string::npos) {
-        // again only when it is another file: a transport id
-        // comes again with new content (the counter wraps)
+
+    // The files of the programme guide (SPI, ETSI TS 102 371) have a content type
+    // of their own, with subtype 0 for service information and subtype 1 for
+    // programme information. Objects for the advanced profile only add details to
+    // those of the basic profile, and make no sense without them.
+    constexpr uint8_t IMAGE = 2, GUIDE = 7, BASIC_PROFILE = 1;
+    if (hdr.content_type == GUIDE && !hdr.isForProfile(BASIC_PROFILE)) return;
+    if (hdr.content_type == IMAGE) {
+        logos_.image(carousel, hdr.content_name, file_data, file_len);
+    } else if (hdr.content_type == GUIDE && hdr.content_subtype == 0) {
+        logos_.serviceInformation(carousel, hdr.content_name.empty() ? std::to_string(tid) : hdr.content_name,
+                                  file_data, file_len);
+    } else if (hdr.content_type == GUIDE ? hdr.content_subtype == 1 : hdr.content_name.find(".EHB") != std::string::npos) {
+        // The carousel repeats each file all the time. It is only read again if it has
+        // changed, because the same transport id may come with new contents.
         uint32_t h = 2166136261u;
         for (unsigned char ch : hdr.content_name) h = (h ^ ch) * 16777619u;
         for (size_t i = 0; i < file_len; i++) h = (h ^ file_data[i]) * 16777619u;
-        auto seen = processed_files_.find(key);
-        if (seen == processed_files_.end() || seen->second != h) {
-            processed_files_[key] = h;
-            ehb_parser_.parse(hdr.content_name, file_data, file_len);
-        }
+        if (files_read_.size() >= 4096) files_read_.clear();
+        const auto [seen, is_new] = files_read_.emplace(key, h);
+        if (!is_new && seen->second == h) return;
+        seen->second = h;
+        ehb_parser_.parse(hdr, file_data, file_len);
     }
+}
+
+// The decoder of a data subchannel, or nullptr if there are too many of them
+DabStreamProcessor::DataSubchannel* DabStreamProcessor::dataSubchannel(uint8_t scid) {
+    auto it = data_subchannels_.find(scid);
+    if (it == data_subchannels_.end()) {
+        if (data_subchannels_.size() >= MAX_DATA_SUBCHANNELS) {
+            for (auto other = data_subchannels_.begin(); other != data_subchannels_.end();) {
+                if (frame_no_ - other->second.last_frame > DATA_GONE_FRAMES) other = data_subchannels_.erase(other);
+                else ++other;
+            }
+            if (data_subchannels_.size() >= MAX_DATA_SUBCHANNELS) return nullptr;
+        }
+        it = data_subchannels_.emplace(std::piecewise_construct, std::forward_as_tuple(scid), std::forward_as_tuple()).first;
+        it->second.decoder.setMotCallback([this, scid](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
+                                                       size_t file_len) {
+            onMotObject(1u + scid, tid, hdr, file_data, file_len);
+        });
+    }
+    it->second.last_frame = frame_no_;
+    return &it->second;
 }
 
 void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len) {
@@ -554,13 +598,17 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
     if (len < 12) return;
 
     // FCT (0..249): the frame number, a gap is a lost frame. The same FCT
-    // again is the same frame again.
+    // again is the same frame again, and one a few numbers back is a frame that
+    // comes late because the network changed the order of the AF packets: the
+    // audio has gone on without it. A larger step back is taken for a gap of up
+    // to six seconds, because after a loss of that length it looks the same.
+    constexpr int LATE_FRAMES = 8;
     int fct = eti_ni[4];
     if (fct >= 250) {
         frame_no_++;
     } else if (last_fct_ >= 0) {
         int d = (fct - last_fct_ + 250) % 250;
-        if (d == 0) return;
+        if (d == 0 || d >= 250 - LATE_FRAMES) return;
         frame_no_ += d;
         eti_frames_lost_ += static_cast<size_t>(d - 1);
     }
@@ -592,63 +640,33 @@ void DabStreamProcessor::feedEtiFrame(const uint8_t* eti_ni, size_t len, uint64_
 
         if (stream_offset + stream_size > len) break;
 
+        const uint8_t* stream = eti_ni + stream_offset;
+        stream_offset += stream_size;
+
         // Not in this frame: lost for its decoder
-        if ((invalid_scids >> scid) & 1) {
-            stream_offset += stream_size;
-            continue;
-        }
+        if ((invalid_scids >> scid) & 1) continue;
 
         auto found = subchannels_.find(scid);
-        Subchannel* sub = found != subchannels_.end() ? &found->second : nullptr;
-        bool damaged = (damaged_scids >> scid) & 1;
-        if (sub && sub->dabplus) {
-            sub->dabplus->feedFrame(eti_ni + stream_offset, stream_size, frame_no_, damaged);
-            stream_offset += stream_size;
+        if (found == subchannels_.end()) {
+            // A subchannel that no audio service uses may carry the packets of a
+            // data service. Each has a checksum, so it does not matter if others
+            // are damaged.
+            if (DataSubchannel* d = dataSubchannel(scid)) d->decoder.feedSubchannelData(stream, stream_size);
             continue;
         }
-        // Damaged data, for all but DAB+: as lost
-        if (damaged) {
-            stream_offset += stream_size;
-            continue;
+        Subchannel& sub = found->second;
+        if (sub.dabplus) {
+            // (this decoder checks its superframes and corrects wrong bytes by itself)
+            sub.dabplus->feedFrame(stream, stream_size, frame_no_);
+        } else if (sub.mp2 && !((damaged_scids >> scid) & 1)) {
+            // Nothing would reveal a wrong byte in it, so damaged data counts as
+            // lost. After lost frames, the part of an MPEG frame that is buffered
+            // is dropped; the time of the next one follows from the frame it begins
+            // in.
+            if (sub.mp2_last_frame >= 0 && frame_no_ - sub.mp2_last_frame > 1) sub.mp2->resync();
+            sub.mp2_last_frame = frame_no_;
+            sub.mp2->feedFrame(stream, stream_size, frame_no_);
         }
-        if (sub && sub->mp2) {
-            // Lost frames: what is buffered of an MPEG frame goes; the
-            // time of the next one follows from the frame it begins in
-            if (sub->mp2_last_frame >= 0 && frame_no_ - sub->mp2_last_frame > 1) sub->mp2->resync();
-            sub->mp2_last_frame = frame_no_;
-            sub->mp2->feedFrame(eti_ni + stream_offset, stream_size, frame_no_);
-            stream_offset += stream_size;
-            continue;
-        }
-
-        // The subchannel of an audio service that is not started carries no
-        // packets: its bytes would only now and then look like one
-        if (sub) {
-            if (data_subchannels_.erase(scid)) {
-                epg_decoders_.erase(scid);
-            }
-            stream_offset += stream_size;
-            continue;
-        }
-
-        // Process data subchannels for EPG accumulation
-        if (epg_decoders_.size() < MAX_DATA_SUBCHANNELS && data_subchannels_.insert(scid).second) {
-            auto decoder = std::make_unique<PacketDecoder>();
-
-            decoder->setMotCallback([this, scid](uint16_t tid, const MOTHeaderInfo& hdr, const uint8_t* file_data,
-                                                 size_t file_len) {
-                onMotObject(1u + scid, tid, hdr, file_data, file_len);
-            });
-
-            epg_decoders_[scid] = std::move(decoder);
-        }
-
-        auto epg_it = epg_decoders_.find(scid);
-        if (epg_it != epg_decoders_.end()) {
-            epg_it->second->feedSubchannelData(eti_ni + stream_offset, stream_size);
-        }
-
-        stream_offset += stream_size;
     }
 }
 

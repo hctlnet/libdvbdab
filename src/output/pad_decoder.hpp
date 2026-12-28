@@ -111,8 +111,9 @@ using DLPlusCallback = std::function<void(const std::string& text,
 // PAD decoder: the PAD of each audio frame in order. The X-PAD data groups of
 // dynamic labels (application types 2 and 3) are collected, checked by their
 // CRC and put together into labels: a label is complete when all its segments
-// of one toggle state came. Lost frames make an unfinished data group void
-// (discontinuity()).
+// came. A segment with another toggle bit, or one that differs from an earlier
+// one with the same number, begins a new label. Lost frames make an unfinished
+// data group void (discontinuity()).
 class PadDecoder {
 public:
     PadDecoder();
@@ -150,7 +151,7 @@ public:
 
     // The current label and its tags
     const std::string& getDLSText() const { return label_text_; }
-    const std::vector<DLPlusTag>& getDLPlusTags() const { return tags_; }
+    const std::vector<DLPlusTag>& getDLPlusTags() const { return label_tags_; }
 
     // Statistics
     size_t getPadCount() const { return pad_count_; }
@@ -163,6 +164,7 @@ private:
     // group length indicator (clause 7.4.5.1.1; 0: none said): of whichever
     // application starts one next
     size_t dg_len_next_{0};
+    std::vector<uint8_t> dg_len_;   // the indicator: in short X-PAD it takes two frames
 
     // X-PAD MOT: the data group being collected, its length from the data
     // group length indicator before it (0: none said)
@@ -188,21 +190,24 @@ private:
     void segment(const uint8_t* dg, size_t field_len);
     void dlPlus(const uint8_t* dg, size_t field_len);
     void labelComplete();
+    void dropTags();
     void emitTags();
 
-    // X-PAD: the application type and length of the last data subfield (a
-    // variable X-PAD without contents indicator continues it)
+    // X-PAD: the application type of the last data subfield, and the length of
+    // the whole field with its contents indicators (clause 7.4.2.2: a variable
+    // X-PAD without contents indicators is as long as the one before, and all of
+    // it continues the last subfield)
     uint8_t last_type_ = 0;
-    size_t last_len_ = 0;
+    size_t last_field_ = 0;
 
     // the dynamic label data group being collected
     std::vector<uint8_t> dg_;
     size_t dg_need_ = 0;     // its length once its prefix is there, 0 = not yet
     bool dg_active_ = false;
 
-    // the label being put together: up to 8 segments of one toggle state
+    // the label being put together: up to 8 segments of one toggle state, each
+    // with its prefix (2 bytes)
     int seg_toggle_ = -1;
-    uint8_t seg_charset_ = 0;
     std::array<std::vector<uint8_t>, 8> seg_;
     uint8_t seg_have_ = 0;   // bit per segment
     int seg_last_ = -1;      // number of the last segment, -1 = not seen yet
@@ -210,9 +215,11 @@ private:
     // the complete label
     int label_toggle_ = -1;
     std::string label_text_;
+    std::vector<size_t> label_breaks_;   // where word breaks were left out of it
+    std::vector<DLPlusTag> label_tags_;  // its tags, with their positions in label_text_
     bool label_done_ = false;   // the label of seg_toggle_ was put out
 
-    // DL Plus tags and the toggle of the label they belong to (link bit)
+    // DL Plus tags as sent, and the toggle of the label they belong to (link bit)
     std::vector<DLPlusTag> tags_;
     int tags_link_ = -1;
     bool tags_done_ = false;

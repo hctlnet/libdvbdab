@@ -79,8 +79,10 @@ std::vector<uint8_t> uecpPtyFrame(uint8_t pty);
 std::vector<uint8_t> uecpEonTrafficFrame(uint16_t pi_tn, uint16_t pi_on, bool tp_on, bool ta_on);
 
 // A UECP frame with a RadioText message (MEC 0x0A) of rds_text (from
-// rdsRadioText; empty: no text); ab_flag: the A/B flag, changed with the text
-std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool ab_flag);
+// rdsRadioText; empty: no text). toggle_ab: the text is a new one, so the encoder is
+// to change the A/B flag, at which receivers clear their display and read the text
+// anew; false when the same text is sent again
+std::vector<uint8_t> uecpRadioTextFrame(const std::string& rds_text, bool toggle_ab);
 
 // A slide of the slideshow of a service (an image file, JPEG or PNG), for
 // receivers that know it: in pieces, each a manufacturer's specific command

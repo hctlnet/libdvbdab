@@ -10,6 +10,7 @@
 #include "../src/logging.h"
 #include "../src/utils/crc_utils.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -309,8 +310,215 @@ struct Stream {
     }
 };
 
+// An ensemble of two services, tuned to and complete
+struct Tuned {
+    DABParser p;
+    Fic fic;
+    int n = 0;
+    uint32_t revision = 0;   // as of the last run()
+
+    Tuned() {
+        fic.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3)}))});
+        fic.config2 = fig0(2, cat({service(0x1001, 1, true), service(0x1002, 2, true)}));
+        fic.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two")};
+        run(60);
+    }
+    void run(int frames) {
+        feed(p, fic, frames, n);
+        changed = p.revision() - revision;
+        revision = p.revision();
+    }
+    uint32_t changed = 0;    // how often the ensemble changed in the last run()
+    DABService get(uint32_t sid) const {
+        const DABService* s = find(p.get_ensemble(), sid);
+        return s ? *s : DABService{};
+    }
+    // the time of the ensemble in seconds since 1970, -1 without one
+    double time() const {
+        int64_t ms = 0;
+        return p.utc_now(ms) ? static_cast<double>(ms) / 1000 : -1;
+    }
+};
+
+static Bytes other(Bytes fig0_) { fig0_[1] |= 0x40; return fig0_; }   // OE = 1 in a FIG 0
+
+// FIG 0/10 of a time in seconds since 1970
+static Bytes date_and_time(int64_t t, bool long_form) {
+    const int mjd = 40587 + static_cast<int>(t / 86400), s = static_cast<int>(t % 86400), hh = s / 3600, mm = s / 60 % 60;
+    Bytes b = {static_cast<uint8_t>(mjd >> 10), static_cast<uint8_t>(mjd >> 2),
+               static_cast<uint8_t>((mjd & 3) << 6 | (long_form ? 0x08 : 0) | hh >> 2), static_cast<uint8_t>((hh & 3) << 6 | mm)};
+    if (long_form) b.insert(b.end(), {static_cast<uint8_t>(s % 60 << 2), 0});
+    return fig0(10, b);
+}
+
+// What does not concern this ensemble as it is now, and labels down to their last character
+static void test_foreign_and_labels() {
+    {
+        Tuned t;
+        const Bytes guide_12 = fig0(13, {0x10, 0x01, 0x01, 0x00, 0xE2, 0x0C, 0x3C});
+        t.fic.labels.push_back(guide_12);
+        t.run(20);
+        check(t.get(0x1001).xpad_spi_type == 12, "a programme guide in the X-PAD on type 12");
+
+        // Up to V1.4.1 of the standard: OE = 1 is for other ensembles and FM services
+        Bytes ensemble = label(0, 0x4321, "Neighbour"), fm = label(1, 0x1001, "On FM");
+        ensemble[1] |= 0x08;
+        fm[1] |= 0x08;
+        t.fic.labels.insert(t.fic.labels.end(), {ensemble, fm, other(fig0(13, {0x10, 0x01, 0x01, 0x00, 0xE2, 0x08, 0x3C})),
+                                                 other(fig0(17, {0x10, 0x01, 0x00, 5}))});
+        // the next configuration has no guide in the X-PAD of the service
+        t.fic.labels.push_back(fig0(13, {0x10, 0x01, 0x01, 0x00, 0x42, 0x0C, 0x3C}, true));
+        t.run(200);
+        check(!t.changed && t.p.get_ensemble().eid == 0x1234 && t.p.get_ensemble().label == "Ensemble" &&
+                  t.get(0x1001).label == "One" && !t.get(0x1001).pty && t.get(0x1001).xpad_spi_type == 12,
+              "what is said about other ensembles and the next configuration does not count");
+    }
+    {
+        // UCS-2: the second byte of U+0420 is that of a blank
+        Tuned t;
+        const auto ucs2 = [](const std::u16string& text) {
+            std::string b;
+            for (char16_t c : text) { b += static_cast<char>(c >> 8); b += static_cast<char>(c); }
+            while (b.size() < 16) b += std::string("\0 ", 2);
+            return b;
+        };
+        t.fic.labels = {label(0, 0x1234, std::string("Radio  Eins\0\0\0\0\0", 16)),
+                        label(1, 0x1001, ucs2(u"\u0420\u0410\u0414\u0418\u041E \u0420"), 6), label(1, 0x1002, "")};
+        t.run(20);
+        check(t.get(0x1001).label == "\xD0\xA0\xD0\x90\xD0\x94\xD0\x98\xD0\x9E \xD0\xA0",
+              "a label in UCS-2 is whole, whatever its last character is");
+        check(t.p.get_ensemble().label == "Radio  Eins" && t.get(0x1002).label.empty(),
+              "blanks and zero bytes after a label go, those in it stay");
+    }
+    {
+        // the number of clusters had five bits up to V1.4.1
+        Tuned t;
+        t.fic.labels.push_back(fig0(18, {0x10, 0x01, 0x00, 0x02, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x02, 0x00, 0x06, 0x01, 0x05}));
+        t.run(20);
+        check(t.get(0x1001).announcement_clusters.size() == 8 && t.get(0x1002).announcement_clusters == std::vector<uint8_t>{5} &&
+                  t.get(0x1002).announcement_support == 0x0006,
+              "announcement support in eight clusters, and the service after it");
+    }
+}
+
+// The time of a sender that only gives hours and minutes
+static void test_short_time() {
+    Tuned t;
+    const std::vector<Bytes> labels = t.fic.labels;
+    const int64_t start = 1795046370;                       // 2026-11-18 23:59:30 UTC
+    const int first = t.n;
+    const auto now = [&] { return static_cast<double>(start) + (t.n - first) * 0.024; };
+    double early = 0, wrong = 0;
+    const auto seconds = [&](int count, bool long_form) {
+        for (int i = 0; i < count; i++) {
+            t.fic.labels = {date_and_time(static_cast<int64_t>(now() + 0.024), long_form)};
+            t.run(1);
+            t.fic.labels = labels;
+            t.run(41);
+            // (the FIG comes once a second: the minute is up to a second old when it changes)
+            if (t.time() >= 0) wrong = std::max(wrong, std::abs(now() - t.time()));
+            else early = now();
+        }
+    };
+    seconds(27, false);
+    check(t.time() < 0, "hours and minutes alone are no time yet");
+    seconds(150, false);
+    check(early > 0 && early < static_cast<double>(start) + 32 && wrong <= 1.02,
+          "the time is known when the minute changes, and right from then on, also over midnight");
+    // six minutes were lost: no guess at the second, the next change of the minute tells it
+    const double before = t.time();
+    t.fic.labels = {date_and_time(static_cast<int64_t>(before) + 360, false)};
+    t.run(30);
+    check(std::abs(t.time() - before - 0.72) < 0.01, "a minute that does not follow the last one does not tell when it began");
+    t.fic.labels = {date_and_time(static_cast<int64_t>(before) + 420, false)};
+    t.run(1);
+    check(static_cast<int64_t>(t.time()) % 60 == 0 && t.time() > before + 300, "the one after it is");
+    t.fic.labels = {date_and_time(start, true)};
+    t.run(1);
+    t.fic.labels = {date_and_time(start + 60, false), date_and_time(start + 120, false)};
+    t.run(10);
+    check(std::abs(t.time() - static_cast<double>(start) - 0.24) < 0.01, "the long form counts at once and takes precedence over the short one");
+}
+
+// What the FIC used to say about a service and no longer does
+static void test_said_no_more() {
+    Tuned t;
+    const std::vector<Bytes> labels = t.fic.labels;
+    const Bytes language = fig0(5, {0x01, 0x09}), fixed_type = fig0(17, {0x10, 0x01, 0x00, 10}),
+                type_now = fig0(17, {0x10, 0x01, 0x80, 1}), announcements = fig0(18, {0x10, 0x01, 0x00, 0x02, 0x01, 0x05}),
+                guide = fig0(13, {0x10, 0x01, 0x01, 0x00, 0xE2, 0x08, 0x3C});
+    const auto all = [](const DABService& s) {
+        return s.language == 0x09 && s.pty == 10 && s.announcement_support == 0x0002 && s.xpad_spi_type == 8;
+    };
+    t.fic.labels.insert(t.fic.labels.end(), {language, fixed_type, announcements, guide});
+    t.run(20);
+    check(all(t.get(0x1001)), "language, programme type, announcement support and guide of a service");
+    // each of them only every five seconds, much less often than the standard asks for
+    for (int i = 0; i < 6; i++) {
+        t.fic.labels = {cat({language, fixed_type}), cat({announcements, guide})};
+        t.run(2);
+        if (t.changed) break;
+        t.fic.labels = labels;
+        t.run(208);
+        if (t.changed) break;
+    }
+    check(!t.changed && all(t.get(0x1001)), "they stay while they are repeated");
+
+    t.fic.labels = labels;
+    t.fic.labels.push_back(type_now);
+    t.run(250);
+    check(!t.changed && all(t.get(0x1001)), "and for some seconds after the last time");
+    t.run(200);
+    const DABService s = t.get(0x1001);
+    check(s.pty == 1 && !s.language && !s.announcement_support && s.announcement_clusters.empty() && !s.xpad_spi_type && s.label == "One",
+          "then only what is still sent counts: the dynamic programme type instead of the static one");
+    check(t.changed && t.changed <= 4, "the ensemble reports that it has changed");
+
+    // the subchannel goes to another service
+    t.fic.labels.push_back(language);
+    t.run(10);
+    check(t.get(0x1001).language == 0x09, "a language again");
+    t.fic.labels = {labels[0], label(1, 0x1003, "Three"), labels[2]};
+    t.fic.config2 = fig0(2, cat({service(0x1003, 1, true), service(0x1002, 2, true)}));
+    t.run(600);
+    check(t.get(0x1003).label == "Three" && !t.get(0x1003).language && !find(t.p.get_ensemble(), 0x1001),
+          "a service does not inherit the language of the one that had its subchannel before");
+}
+
+// Audio under access control is not for a receiver without it
+static void test_access_control() {
+    Bytes scrambled = service(0x1002, 2, true);
+    scrambled.back() |= 0x01;   // CA flag of the component
+    {
+        DABParser p;
+        Fic fic;
+        fic.config = cat({ensemble_info(0x1234), fig0(1, cat({subch_eep(1, 18, 3), subch_eep(2, 18, 3)}))});
+        fic.config2 = fig0(2, cat({service(0x1001, 1, true), scrambled}));
+        fic.labels = {label(0, 0x1234, "Ensemble"), label(1, 0x1001, "One"), label(1, 0x1002, "Two")};
+        int n = 0;
+        feed(p, fic, 60, n);
+        check(p.is_complete() && find(p.get_ensemble(), 0x1001) && !find(p.get_ensemble(), 0x1002),
+              "a service with audio under access control is not listed, and nobody waits for it");
+    }
+    {
+        Tuned t;
+        t.fic.config2 = fig0(2, cat({service(0x1001, 1, true), scrambled}));
+        t.run(600);
+        check(t.p.get_ensemble().services.size() == 1 && find(t.p.get_ensemble(), 0x1001),
+              "one that changes to access control goes");
+        t.fic.config2 = fig0(2, cat({service(0x1001, 1, true), service(0x1002, 2, true)}));
+        t.run(20);
+        check(t.p.get_ensemble().services.size() == 2 && t.get(0x1002).label == "Two", "and is back when it is free again");
+    }
+}
+
 int main() {
     set_log_callback([](LogLevel, const char*, const char*) {});
+
+    test_foreign_and_labels();
+    test_short_time();
+    test_said_no_more();
+    test_access_control();
 
     check(dvbdab_version() == (DVBDAB_VERSION_MAJOR << 16 | DVBDAB_VERSION_MINOR << 8 | DVBDAB_VERSION_PATCH) &&
               std::string(dvbdab_version_string()) == std::to_string(DVBDAB_VERSION_MAJOR) + "." +

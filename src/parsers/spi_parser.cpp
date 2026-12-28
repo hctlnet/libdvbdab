@@ -147,6 +147,10 @@ bool SpiParser::parseSchedule(const void* schedule_node_ptr, uint32_t service_id
     EpgSchedule schedule;
     schedule.service_id = service_id;
     schedule.last_update = time(nullptr);
+    if (pugi::xml_node scope = schedule_node.child("scope")) {
+        schedule.scope_start = parseDateTime(scope.attribute("startTime").as_string());
+        schedule.scope_end = parseDateTime(scope.attribute("stopTime").as_string());
+    }
 
     // Parse all programme elements
     for (pugi::xml_node prog = schedule_node.child("programme"); prog;

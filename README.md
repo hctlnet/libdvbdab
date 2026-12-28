@@ -5,8 +5,8 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 ## Features
 
 - **DAB/DAB+ Audio Decoding**
-  - DAB+ (HE-AAC v2) superframe decoding: FireCode sync, Reed-Solomon
-    correction of superframes with damaged frames (2.12 on), AU CRC check
+  - DAB+ (HE-AAC v2) superframe decoding: Fire code sync, Reed-Solomon
+    correction of superframes with wrong bytes (2.12 on), AU CRC check
   - DAB (MPEG-1 Layer II) frame extraction
   - Dynamic labels (DLS) from the PAD of DAB+ and DAB (MPEG Layer II) audio:
     data groups checked by their CRC, a label only when all its segments
@@ -15,25 +15,35 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
 
 - **Lost frames**
   - The frame counter of the ETI frames (FCT) tells lost frames. A DAB+
-    superframe keeps its frames at their place: of one with lost frames the AUs
-    before the first lost one are still put out (with their CRC; SBR codes its
-    envelopes relative to the AU before, the rest waits for the next
-    superframe), one without its first frame (the header) is lost.
+    superframe keeps its frames at their place. If some of them are lost, the
+    AUs that came whole are still put out (with their CRC). With SBR these are
+    only the ones before the first lost AU: SBR codes its envelopes relative to
+    the AU before, so the rest waits for the next superframe. A superframe
+    without its first frame (the header) is lost.
   - The PTS keep the time line: lost AUs and MP2 frames leave a gap.
-  - Wrong bytes (2.12 on): each DAB+ superframe carries a Reed-Solomon code,
+  - Wrong bytes: each DAB+ superframe carries a Reed-Solomon code,
     RS(120, 110), that corrects up to 5 wrong bytes in each of its code words
-    (ETSI TS 102 563 clause 6). An ETI frame from ETI-NA or TS NI whose data
-    CRC does not match (its header CRC does) no longer counts as lost for the
-    DAB+ subchannels: their data goes on marked as damaged, the RS code of
-    the whole superframe corrects it - a damaged superframe header among it -
-    and the CRC of each AU drops what is left. Frames that came right are not
-    touched. For MP2 and data subchannels such a frame is lost, as before.
-    A TS NI frame with a lost TS packet comes out shortened: the subchannels
-    before the gap are whole and taken, the ones after it fail their AU CRC.
+    (ETSI TS 102 563 clause 6). When the header of a whole superframe or an AU in
+    it fails its check, the code corrects it, and the CRC of each AU drops what
+    is still wrong. A superframe without errors costs nothing. Since 2.14 this
+    no longer depends on where the frames come from: a receiver that builds ETI
+    frames from what it has decoded itself (DAB from an antenna) gives them CRCs
+    that match even if its Viterbi decoder has left wrong bytes. An ETI frame
+    from ETI-NA or TS NI whose header CRC matches but whose data CRC does not
+    goes to the DAB+ and the data subchannels as well, because they have checks
+    of their own; for an MP2 subchannel it is lost.
+  - Lost TS packets of ETI-NA and TS NI (2.14 on): the continuity counter
+    tells how many packets are missing, and zeros take their place. A lost
+    packet therefore only damages the frame it was part of, and everything
+    behind it stays where it belongs. After a longer outage the frames are
+    found again without any help from outside.
   - EDI without PFT FEC: of an AF packet with lost PF fragments the
     subchannels whose bytes came are still taken (the TAG items of the last
     complete AF packet locate them); the others are marked
-    (`EtiFrameExCallback`), the C API streamer uses it.
+    (`EtiFrameExCallback`), the C API streamer uses it. The fragments may
+    arrive in any order, and those of several AF packets may be interleaved.
+    When one is missing, the frames behind it wait up to about 70 ms for it
+    (2.14 on).
 
 - **DAB+ output** (`aac_output` of the streamer config, 2.2 on)
   - DAB+ AUs are 960-sample frames. ADTS cannot say so: decoders take 1024
@@ -90,10 +100,14 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     local time offset and international table (FIG 0/9), date and time
     (FIG 0/10): in the structures of the API
     (`dvbdab_streamer_get_time()` for the time) and in the TS
+  - What the ensemble no longer says about a service is dropped after twelve
+    seconds; it is repeated about once a second (2.14 on)
+  - A service whose audio is under access control (the CA flag of FIG 0/2) is
+    not listed, since the library cannot decode it (2.14 on)
 
 - **MPEG-TS Output**
   - Custom TS muxer (no FFmpeg dependency)
-  - DVB SI: PAT, PMT, SDT, EIT schedule (from EHB) and EIT
+  - DVB SI: PAT, PMT, SDT, EIT schedule (from the programme guide) and EIT
     present/following (the programme of the schedule that is on by the time
     of the ensemble, and the next one), TDT. The SDT says for each service
     which EIT it has.
@@ -183,9 +197,16 @@ C/C++ library for receiving DAB/DAB+ (Digital Audio Broadcasting) from DVB satel
     of RDS (IEC 62106-2 annex D).
 
 - **EPG Support**
-  - The programme information files of the binary SPI/EPG (ETSI TS 102 371,
-    `.EHB` in a MOT carousel): schedules with title, description, and the
-    language they are in
+  - The programme information files of the binary SPI/EPG (ETSI TS 102 371)
+    in a MOT carousel: schedules with title, description, and the language
+    they are in. The content type of the MOT object tells what a file is, and
+    its schedules and its MOT header tell which services it is for. Up to 2.13
+    all of this was taken from the file names, which broadcasters are free to
+    choose.
+  - A file replaces everything the guide had for its services in the period it
+    covers: a programme that was moved or cancelled is gone as soon as the new
+    file is there. A programme that is broadcast several times appears at each
+    of these times (2.14 on).
   - Station logos: the service information file of the guide names the
     images of the carousel that are logos of the services (several sizes
     per service, PNG or JPEG); a callback gets each of them, see
@@ -318,9 +339,12 @@ static void ts_out(void *opaque, const uint8_t *data, size_t len)
     dvbdab_streamer_destroy(streamer);
 ```
 
-For ETI-NA and TS NI the streamer is fed TS packets instead, and `pid` (for
-ETI-NA also `eti_padding`, `eti_bit_offset`, `eti_inverted`, which the
-scanner finds) takes the place of the address.
+For ETI-NA and TS NI the streamer is fed TS packets instead, and `pid` takes
+the place of the address. The streamer finds out by itself how the frames of
+an ETI-NA stream are packed; with the `eti_padding` that the scanner has
+found it starts a little sooner. Feed it every packet of the PID as it was
+received, including those with the transport error indicator, because it
+counts them.
 
 An ensemble that changes while the stream runs is followed: services that
 come are added (and started, after `dvbdab_streamer_start_all()`), services
@@ -384,8 +408,9 @@ per process, not per handle.
 ### Statistics
 
 `dvbdab_streamer_get_stats()` counts what came in and went out: ETI frames,
-frames missing by their counter, ETI-NA and TS NI frames with a bad CRC, EDI
-frames put together from incomplete packets, TS packets.
+frames missing by their counter, ETI-NA and TS NI frames with a bad CRC, TS
+packets missing by their continuity counter (2.14 on), EDI frames put together
+from incomplete packets, TS packets that went out.
 `dvbdab_streamer_get_service_stats()` has the same for one service: frames,
 audio units (DAB+ AUs, MP2 frames), the ones lost or dropped by their CRC,
 what the transcoder could not decode, dynamic labels, what the Reed-Solomon
@@ -427,6 +452,7 @@ asked at compile time:
 | `DVBDAB_HAVE_RS` | 2.12.0 | the RS code of the DAB+ superframes; `rs_corrected`, `rs_failed`, `headers_repaired` of the service statistics |
 | `DVBDAB_HAVE_TRAFFIC` | 2.12.0 | TP and TA in the RDS of the services; the programme guide in the X-PAD |
 | `DVBDAB_HAVE_PTY` | 2.13.0 | the programme type in the RDS of the services |
+| `DVBDAB_HAVE_TS_LOSS` | 2.14.0 | lost TS packets of ETI-NA and TS NI; `ts_packets_missing` of the statistics |
 
 [CHANGELOG.md](CHANGELOG.md) has what each version changed.
 
@@ -438,12 +464,12 @@ make -C build
 (cd build && ctest)
 ```
 
-`ctest` runs the tests that check themselves with synthetic input - the EDI
-input with damaged and crafted packets, the DAB+ decoder, dynamic labels and
-RDS, the TS that goes out (through a small TS checker), the limits of the
-packet mode decoder - and each fuzz harness over its seeds. Fuzzing itself:
-[fuzz/README.md](fuzz/README.md). The other programs in `tests/` print what
-they find in a capture; captures are not in the repository.
+`ctest` runs the tests that check themselves with synthetic input - EDI,
+ETI-NA and TS NI with lost, damaged and crafted packets, the DAB+ decoder,
+dynamic labels and RDS, MOT carousels, the programme guide and the logos, the
+TS that goes out (through a small TS checker) - and each fuzz harness over its
+seeds. Fuzzing itself: [fuzz/README.md](fuzz/README.md). The other programs in
+`tests/` print what they find in a capture; captures are not in the repository.
 
 The ensembles libdvbdab was tested with, by satellite and from the air, and
 how each is carried (EDI in MPE or GSE, ETI-NA, TS NI):
@@ -451,8 +477,9 @@ how each is carried (EDI in MPE or GSE, ETI-NA, TS NI):
 
 ## Standalone Tools
 
-`edi_info` and `edi_extract` (sources in `tools/`, with an EDI parser of
-their own that needs no FIC) are built with the library and not installed.
+`edi_info` and `edi_extract` (sources in `tools/`) are built with the library
+and not installed. They read the TAG items of the EDI packets directly and
+need no FIC.
 
 The tools and tests read MPE captures (`tests/support/mpe_ip_source.hpp`
 takes the IPv4 packets out of one PID); with 2.0 they no longer read GSE or
@@ -520,7 +547,7 @@ Some EDI streams do not include FIC (Fast Information Channel) data. Without FIC
 - **edi_extract** can extract raw audio data for manual analysis
 - Codec detection works by pattern matching:
   - MP2: Look for 0xFFFC sync word (MPEG-1 Layer II)
-  - DAB+: Look for FireCode CRC in superframe header
+  - DAB+: Look for the Fire code of the superframe header
   - Data: Low bitrate (<16 kbps) subchannels
 
 What this gave for one such stream: [docs/ficless-edi-36e.md](docs/ficless-edi-36e.md).
@@ -534,8 +561,7 @@ IPv4 (the caller's, from
 MPE or GSE) ─────────────────► UdpExtractor ──► EnsembleManager ──┐
                                                      │           │
                                                      ▼           │
-ETI-NA ──► etina_pipeline ───────────────────────────┤           │
-TSNI   ──► tsni frame assembly ──────────────────────┘           │
+ETI-NA, TS NI ───────────────► EtiInput ─────────────┘           │
                                                                  ▼
                                                      DabStreamProcessor
                                                      (audio decode + TS mux)
@@ -570,9 +596,11 @@ Deterministic PID allocation based on subchannel_id:
 
 - ETSI EN 300 401 - DAB system specification
 - ETSI TS 102 563 - DAB+ audio (HE-AAC)
-- ETSI EN 300 799 - ETI format
-- ETSI TS 102 980 - DLS (Dynamic Label Segment)
-- ETSI TS 102 371 - EHB (Electronic Programme Guide)
+- ETSI ETS 300 799 - ETI, the interface to the transmitters (ETI-NI, ETI-NA)
+- ETSI TS 102 693, TS 102 821 - EDI, the same over IP
+- ETSI EN 301 234 - MOT, the protocol of slides and carousels
+- ETSI TS 102 980 - Dynamic Label Plus
+- ETSI TS 102 371, TS 102 818 - SPI, the programme guide and the logos
 - ISO/IEC 13818-1 - MPEG-2 Systems (TS structure)
 - ETSI EN 300 468 - DVB SI (Service Information)
 

@@ -1,8 +1,8 @@
 /**
  * edi_extract - Extract audio from EDI streams without FIC
  *
- * Extracts raw audio data from subchannels in BBF/GSE/MPE encapsulated
- * EDI streams. Works even when FIC data is not present.
+ * Writes the data of subchannels in an MPE capture to files, exactly as they
+ * are in the stream. Works even when FIC data is not present.
  *
  * Usage: edi_extract <format> <input.ts> <subchannel> <output> [pid]
  *   format: mpe
@@ -10,40 +10,22 @@
  *   output: output filename (or prefix if "all")
  *   pid: PID for MPE format (default 3000)
  *
- * Output format is determined by codec detection:
- *   - MP2: raw MPEG audio (.mp2)
- *   - DAB+: AAC with ADTS headers (.aac) - requires fdk-aac
+ * With "all", the name of a file tells what is in it:
+ *   - .mp2: MPEG Layer II audio, which any player takes
+ *   - .raw: anything else, such as the superframes of DAB+
  */
 
-#include "../tests/support/mpe_ip_source.hpp"
-#include "parsers/udp_extractor.hpp"
-#include "parsers/pf_reassembler.hpp"
-#include "utils/byte_utils.hpp"
+#include "edi_capture.hpp"
 #include <iostream>
 #include <fstream>
 #include <map>
 #include <cstring>
 
-using namespace dvbdab;
-
 struct SubchannelData {
     std::vector<uint8_t> buffer;
     size_t frame_count = 0;
     int mp2_votes = 0;
-    int dabplus_votes = 0;
 };
-
-// Check for MP2 sync
-static bool looks_like_mp2(const uint8_t* data, size_t len) {
-    if (len < 4) return false;
-    for (size_t i = 0; i + 4 <= len && i < 32; i++) {
-        if (data[i] == 0xFF && (data[i+1] & 0xF0) == 0xF0) {
-            uint8_t layer = (data[i+1] >> 1) & 0x03;
-            if (layer == 2) return true;
-        }
-    }
-    return false;
-}
 
 static void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog << " <format> <input.ts> <subchannel> <output> [pid]\n";
@@ -71,81 +53,31 @@ int main(int argc, char* argv[]) {
     bool extract_all = (strcmp(subchan_arg, "all") == 0);
     int target_subchan = extract_all ? -1 : std::stoi(subchan_arg);
 
-    std::ifstream file(filename, std::ios::binary);
-    if (!file) {
-        std::cerr << "Cannot open: " << filename << std::endl;
-        return 1;
-    }
-
-    // Create appropriate source
     // MPE captures only: the library takes IPv4 packets, GSE and BBFrames
     // are the receiver's (since 2.0)
-    std::unique_ptr<dvbdab::test::MpeIpSource> source;
-    if (strcmp(format, "mpe") == 0) {
-        source = std::make_unique<dvbdab::test::MpeIpSource>(mpe_pid);
-    } else {
+    if (strcmp(format, "mpe") != 0) {
         std::cerr << "Unknown format: " << format << " (only mpe)\n";
         return 1;
     }
 
-    PF_Reassembler pf;
     std::map<int, SubchannelData> subchannels;
     size_t af_count = 0;
 
-    UdpExtractor udp_extractor([&](uint32_t /*ip*/, uint16_t /*port*/,
-                                    const uint8_t* payload, size_t len) {
-        if (len < 2 || payload[0] != 'P' || payload[1] != 'F') return;
-
-        PF_Header hdr;
-        if (!pf.parse_pf_header(payload, len, hdr)) return;
-
-        size_t af_len = 0;
-        const uint8_t* af = pf.add_fragment(hdr, payload, len, af_len);
-        if (!af || af_len < 10) return;
-        if (af[0] != 'A' || af[1] != 'F') return;
-
-        af_count++;
-        uint32_t taglength = read_be32(af + 2);
-        const uint8_t* tagpkt = af + 10;
-
-        // Find est? tags
-        for (size_t i = 0; i + 8 <= taglength; ) {
-            uint32_t tagId = read_be32(tagpkt + i);
-            uint32_t taglen_bits = read_be32(tagpkt + i + 4);
-            if (taglen_bits % 8 != 0) break;
-            uint32_t taglen = taglen_bits / 8;
-            const uint8_t* val = tagpkt + i + 8;
-
-            if ((tagId & 0xFFFFFF00) == 0x65737400 && taglen >= 3) {
-                int idx = tagId & 0xFF;
-
-                if (extract_all || idx == target_subchan) {
-                    const uint8_t* audio = val + 3;
-                    size_t audio_len = taglen - 3;
-
-                    auto& data = subchannels[idx];
-                    data.buffer.insert(data.buffer.end(), audio, audio + audio_len);
-                    data.frame_count++;
-
-                    if (audio_len > 4 && looks_like_mp2(audio, audio_len)) {
-                        data.mp2_votes++;
-                    }
-                }
-            }
-
-            i += 8 + taglen;
-        }
-    });
-
-    source->setIpCallback([&](const uint8_t* ip_data, size_t len) {
-        udp_extractor.process(ip_data, len);
-    });
+    EdiHandlers on;
+    on.af = [&] { af_count++; };
+    on.tag = [&](uint32_t id, const uint8_t* val, size_t len) {
+        const int idx = estNumber(id, len);
+        if (!idx || (!extract_all && idx != target_subchan)) return;
+        auto& data = subchannels[idx];
+        data.buffer.insert(data.buffer.end(), val + 3, val + len);
+        data.frame_count++;
+        if (looksLikeMp2(val + 3, len - 3)) data.mp2_votes++;
+    };
 
     std::cout << "Processing " << filename << "..." << std::endl;
-
-    std::vector<uint8_t> buffer(65536);
-    while (file.read(reinterpret_cast<char*>(buffer.data()), buffer.size()) || file.gcount()) {
-        source->feed(buffer.data(), file.gcount());
+    if (!readCapture(filename, static_cast<uint16_t>(mpe_pid), on)) {
+        std::cerr << "Cannot open: " << filename << std::endl;
+        return 1;
     }
 
     std::cout << "AF packets processed: " << af_count << std::endl;

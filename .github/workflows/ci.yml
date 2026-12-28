@@ -75,7 +75,7 @@ jobs:
           cmake --build fuzz-build -j"$(nproc)" --target fuzz_edi_stream fuzz_eti_frames fuzz_pad fuzz_mot_epg fuzz_ts_inputs
       - name: Fuzz
         run: |
-          for h in edi_stream:20000 eti_frames:20000 pad:2048 mot_epg:4096 ts_inputs:8192; do
+          for h in edi_stream:20000 eti_frames:20000 pad:2048 mot_epg:4096 ts_inputs:81920; do
             n=${h%%:*}
             mkdir -p corpus/$n
             fuzz-build/fuzz_$n -max_total_time=60 -max_len=${h##*:} -rss_limit_mb=2048 -malloc_limit_mb=64 \

@@ -65,7 +65,9 @@ void DabPlusDecoder::reset() {
     next_frame_ = 0;
     sf_start_ = 0;
     sf_mask_ = 0;
+    header_ok_ = false;
     superframe_buf_.clear();
+    corrected_buf_.clear();
     frame_count_ = 0;
     superframe_count_ = 0;
     au_count_ = 0;
@@ -73,18 +75,17 @@ void DabPlusDecoder::reset() {
     aus_lost_ = 0;
     sf_no_header_ = 0;
     sync_losses_ = 0;
+    rs_corrected_ = 0;
+    rs_failed_ = 0;
+    headers_repaired_ = 0;
     if (pad_decoder_) {
         pad_decoder_->reset();
     }
     pad_next_slot_ = -1;
 }
 
-bool DabPlusDecoder::checkFireCode(const uint8_t* buf) {
-    return firecode_check(buf);
-}
-
-bool DabPlusDecoder::checkAuCrc(const uint8_t* buf, size_t len) {
-    return crc16_ccitt_verify(buf, len);
+bool DabPlusDecoder::checkAuCrc(const uint8_t* au, size_t len) {
+    return !CHECKSUMS_CHECKED || crc16_ccitt_xor(au, len - 2) == static_cast<uint16_t>(au[len - 2] << 8 | au[len - 1]);
 }
 
 namespace {
@@ -211,14 +212,13 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len) {
     return feedFrame(data, len, next_frame_);
 }
 
-void DabPlusDecoder::storeFrame(const uint8_t* data, int idx, bool damaged) {
+void DabPlusDecoder::storeFrame(const uint8_t* data, int idx) {
     size_t offset = idx * frame_size_;
     if (superframe_buf_.size() < frame_size_ * 5) {
         superframe_buf_.resize(frame_size_ * 5);
     }
     std::copy(data, data + frame_size_, superframe_buf_.data() + offset);
     sf_mask_ |= 1u << idx;
-    if (damaged) damaged_mask_ |= 1u << idx;
 }
 
 void DabPlusDecoder::finishSuperframe() {
@@ -226,15 +226,10 @@ void DabPlusDecoder::finishSuperframe() {
         processSuperframe();
     }
     sf_mask_ = 0;
-    damaged_mask_ = 0;
-    header_unchecked_ = false;
+    header_ok_ = false;
 }
 
 bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no) {
-    return feedFrame(data, len, frame_no, false);
-}
-
-bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no, bool damaged) {
     // A DAB+ subchannel is a multiple of 8 kbit/s: 24 bytes per frame each
     if (len < 24 || len % 24 != 0) {
         return false;
@@ -265,6 +260,7 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no
         superframe_buf_.assign(frame_size_ * 5, 0);
         synced_ = false;
         sf_mask_ = 0;
+        header_ok_ = false;
     }
     other_count_ = 0;
 
@@ -285,34 +281,30 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no
             sf_start_ += idx / 5 * 5;
             idx %= 5;
         }
-        // The first frame of a superframe starts with its header: a FireCode
-        // that does not match there means the alignment is lost - unless the
-        // frame came damaged: then the header may be wrong, the RS code of the
-        // superframe may correct it, and it is checked again once the
-        // superframe is whole
-        if (idx == 0 && !checkFireCode(data)) {
-            if (damaged) {
-                header_unchecked_ = true;
-                storeFrame(data, 0, true);
-            } else {
-                synced_ = false;
-                sync_losses_++;
-            }
-        } else {
-            storeFrame(data, static_cast<int>(idx), damaged);
+        // The first frame of a superframe starts with its header. If that is wrong or
+        // did not come, the Reed-Solomon code of the whole superframe may correct it.
+        // Or the superframes begin somewhere else by now: at the frame that has a valid
+        // header.
+        if (idx == 0) {
+            header_ok_ = firecode_check(data);
+        } else if (!header_ok_ && firecode_check(data)) {
+            sync_losses_++;
+            sf_start_ = frame_no;
+            sf_mask_ = 0;
+            header_ok_ = true;
+            idx = 0;
         }
-    }
-
-    // Not synced: look for the header of a superframe (its FireCode)
-    if (!synced_) {
-        if (!checkFireCode(data)) {
+        storeFrame(data, static_cast<int>(idx));
+    } else {
+        // Not synced: look for the header of a superframe
+        if (!firecode_check(data)) {
             return done;
         }
         synced_ = true;
         sf_start_ = frame_no;
         sf_mask_ = 0;
-        damaged_mask_ = 0;
-        storeFrame(data, 0, damaged);
+        header_ok_ = true;
+        storeFrame(data, 0);
         if (frame_count_ <= 10) {
             LOG_DEBUG(DABPLUS, "FireCode SYNC at frame " << frame_count_);
         }
@@ -328,6 +320,18 @@ bool DabPlusDecoder::feedFrame(const uint8_t* data, size_t len, int64_t frame_no
     return done;
 }
 
+const uint8_t* DabPlusDecoder::correctSuperframe() {
+    const size_t s = static_cast<size_t>(bitrate_ / 8);  // RS columns: the number of code words
+    if (sf_mask_ != 0x1f || s == 0 || superframe_buf_.size() < 120 * s) return nullptr;
+    if (corrected_buf_.empty()) {
+        corrected_buf_ = superframe_buf_;
+        const RsSuperframeResult rs = rsDabPlusSuperframe(corrected_buf_.data(), s);
+        rs_corrected_ += rs.corrected;
+        rs_failed_ += rs.failed;
+    }
+    return corrected_buf_.data();
+}
+
 void DabPlusDecoder::processSuperframe() {
     // Without its first frame there is no header (format, AU positions)
     if (!(sf_mask_ & 1)) {
@@ -336,26 +340,17 @@ void DabPlusDecoder::processSuperframe() {
         return;
     }
 
-    uint8_t* sf = superframe_buf_.data();
+    // The bytes as they came. Whatever fails its check is taken from the superframe as the
+    // Reed-Solomon code (ETSI TS 102 563 clause 6) has corrected it: up to 5 wrong bytes in
+    // each of its s code words. That costs nothing as long as everything is right, and what
+    // is right is kept even if the code makes something else of a word with more errors.
+    corrected_buf_.clear();
+    const uint8_t* sf = superframe_buf_.data();
     int s = bitrate_ / 8;  // RS columns
-
-    // A whole superframe with a frame that came damaged: its RS code (ETSI
-    // TS 102 563 clause 6) corrects up to 5 wrong bytes in each of its s code
-    // words, the header among them. (Frames that came right need nothing;
-    // with a frame lost each code word misses 24 bytes, more than it can
-    // restore.)
-    if (damaged_mask_ && sf_mask_ == 0x1f && s > 0 &&
-        superframe_buf_.size() >= static_cast<size_t>(120 * s)) {
-        RsSuperframeResult rs = rsDabPlusSuperframe(sf, static_cast<size_t>(s));
-        rs_corrected_ += rs.corrected;
-        rs_failed_ += rs.failed;
-    }
-    if (header_unchecked_) {
-        if (sf_mask_ != 0x1f || !checkFireCode(sf)) {
-            // a damaged header the code did not correct: the superframe is
-            // lost; the alignment stays (its frame came damaged, it says
-            // nothing about where superframes begin)
-            aus_lost_ += params_.num_aus;
+    if (!header_ok_) {
+        sf = correctSuperframe();
+        if (!sf || !firecode_check(sf)) {
+            aus_lost_ += params_.num_aus;   // no header: lost, but the next one is due in its usual place
             return;
         }
         headers_repaired_++;
@@ -371,12 +366,6 @@ void DabPlusDecoder::processSuperframe() {
                   << (int)sf[2] << " " << (int)sf[3] << " " << (int)sf[4] << " "
                   << (int)sf[5] << " " << (int)sf[6] << " " << (int)sf[7] << std::dec);
     }
-
-    // NOTE: RS de-interleaving is NOT needed here.
-    // The subchannel data from ETI-NI is already in sequential (de-interleaved) format.
-    // RS interleaving is only applied at the transmission layer, not in ETI storage.
-    // Attempting to de-interleave causes CRC errors - do not try again!
-    // (Tested: WDR stream works without de-interleaving, AU offsets are valid)
 
     // Parse format byte (byte 2, after 2-byte FireCode CRC)
     // Bit 7: rfa (reserved)
@@ -463,16 +452,12 @@ void DabPlusDecoder::processSuperframe() {
         LOG_TRACE(DABPLUS, oss.str());
     }
 
-    // Process each AU. After a lost AU the rest of the superframe is left
-    // out too: SBR codes its envelopes relative to the AU before, a decoder
-    // would take them against the wrong one; the first AU of a superframe
-    // is a safe start again.
+    // Process each AU. With SBR the audio of the rest of the superframe is left
+    // out after a lost AU: SBR codes its envelopes relative to the AU before, and
+    // a decoder would apply them to the wrong one. The first AU of a superframe
+    // is a safe start again. Without SBR, every AU stands on its own.
     bool lost_before = false;
     for (int i = 0; i < params_.num_aus; i++) {
-        if (lost_before) {
-            aus_lost_++;
-            continue;
-        }
         // (an AU is its two CRC bytes and at least one more)
         if (au_size[i] < 3 || au_start[i] + au_size[i] < 2 ||
             static_cast<size_t>(au_start[i] + au_size[i]) > audio_super_frame_size) {
@@ -497,22 +482,20 @@ void DabPlusDecoder::processSuperframe() {
             continue;
         }
 
-        // Invert CRC bits (DAB+ uses inverted CRC)
-        sf[au_start[i] + au_size[i] - 2] ^= 0xff;
-        sf[au_start[i] + au_size[i] - 1] ^= 0xff;
-
-        // Check AU CRC
-        if (!checkAuCrc(sf + au_start[i], au_size[i])) {
-            crc_errors_++;
-            lost_before = true;
-            // Restore CRC bytes
-            sf[au_start[i] + au_size[i] - 2] ^= 0xff;
-            sf[au_start[i] + au_size[i] - 1] ^= 0xff;
-            continue;
+        const uint8_t* au = superframe_buf_.data() + au_start[i];
+        const size_t with_crc = static_cast<size_t>(au_size[i]);
+        if (!checkAuCrc(au, with_crc)) {
+            const uint8_t* corrected = correctSuperframe();
+            if (!corrected || !checkAuCrc(corrected + au_start[i], with_crc)) {
+                crc_errors_++;
+                lost_before = true;
+                continue;
+            }
+            au = corrected + au_start[i];
         }
 
         // AU data length excluding CRC
-        size_t au_data_len = au_size[i] - 2;
+        size_t au_data_len = with_crc - 2;
 
         // the PAD of the AU (in its data stream element); lost AUs before it
         // break an X-PAD data group in progress
@@ -520,17 +503,21 @@ void DabPlusDecoder::processSuperframe() {
             int64_t slot = sf_start_ * params_.num_aus / 5 + i;
             if (pad_next_slot_ >= 0 && slot != pad_next_slot_) pad_decoder_->discontinuity();
             pad_next_slot_ = slot + 1;
-            pad_decoder_->processAu(sf + au_start[i], au_data_len);
+            pad_decoder_->processAu(au, au_data_len);
+        }
+        if (lost_before && params_.sbr_flag) {
+            aus_lost_++;
+            continue;
         }
 
         // Build ADTS frame and emit
         if ((callback_ || timed_callback_) && au_data_len > 0 && au_data_len + 32 < output_buf_.size()) {
             size_t out_len;
             if (latm_) {
-                out_len = buildLatmFrame(output_buf_.data(), sf + au_start[i], au_data_len);
+                out_len = buildLatmFrame(output_buf_.data(), au, au_data_len);
             } else {
                 buildAdtsHeader(output_buf_.data(), au_data_len);
-                std::copy(sf + au_start[i], sf + au_start[i] + au_data_len, output_buf_.data() + 7);
+                std::copy(au, au + au_data_len, output_buf_.data() + 7);
                 out_len = au_data_len + 7;
             }
             if (callback_) {
@@ -549,7 +536,7 @@ void DabPlusDecoder::processSuperframe() {
             LOG_TRACE(DABPLUS, "AU" << i << " NOT emitted: au_len=" << au_data_len);
         }
         if (latm_callback_ && au_data_len > 0 && au_data_len + 32 < latm_buf_.size()) {
-            size_t n = buildLatmFrame(latm_buf_.data(), sf + au_start[i], au_data_len);
+            size_t n = buildLatmFrame(latm_buf_.data(), au, au_data_len);
             latm_callback_(latm_buf_.data(), n, sf_start_ * params_.num_aus / 5 + i);
         }
     }

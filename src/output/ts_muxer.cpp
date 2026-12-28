@@ -2,6 +2,7 @@
 #include "rds_uecp.hpp"
 #include "../dab_tables.hpp"
 #include <algorithm>
+#include <ctime>
 #include <iterator>
 
 namespace dvbdab {
@@ -45,12 +46,15 @@ void TsMuxer::removeService(uint16_t sid) {
         subch_to_sid_[services_[i].subchannel_id] = services_[i].sid;
     }
     // (another service on its subchannel goes on with its streams)
-    for (uint16_t pid : {gone.audio_pid, gone.latm_pid}) {
-        if (!usesPid(pid)) audio_streams_.erase(pid);
+    for (uint16_t pid : {gone.audio_pid, gone.latm_pid, gone.rds_pid}) {
+        if (!pid || usesPid(pid)) continue;
+        audio_streams_.erase(pid);
+        radio_text_.erase(pid);
+        slides_.erase(pid);
     }
     eit_pf_.erase(sid);
-    radio_text_.erase(sid);
-    slides_.erase(sid);
+    service_schedules_.erase(sid);
+    schedule_changed_.erase(sid);
     // the PAT and SDT no longer list it
     pat_version_ = (pat_version_ + 1) & 0x1F;
     sdt_version_ = (sdt_version_ + 1) & 0x1F;
@@ -65,7 +69,7 @@ void TsMuxer::addService(const TsService& service) {
 
     // The PAT and SDT that went out earlier do not list this service: a new
     // version makes receivers read them again
-    if (last_psi_pts_ >= 0) {
+    if (psi_sent_ >= 0) {
         pat_version_ = (pat_version_ + 1) & 0x1F;
         sdt_version_ = (sdt_version_ + 1) & 0x1F;
     }
@@ -73,15 +77,31 @@ void TsMuxer::addService(const TsService& service) {
 
 bool TsMuxer::usesPid(uint16_t pid) const {
     return std::any_of(services_.begin(), services_.end(), [pid](const TsService& s) {
-        return s.audio_pid == pid || (pid && s.latm_pid == pid);
+        return s.audio_pid == pid || (pid && (s.latm_pid == pid || s.rds_pid == pid));
     });
 }
 
-// The time of the audio of a service: the one of its last frame put out (the
-// services of an ensemble need not be on one time line); pts without one
-int64_t TsMuxer::ownTime(const TsService& svc, int64_t pts) const {
+const TsService* TsMuxer::rdsOwner(uint16_t rds_pid) const {
+    auto it = std::find_if(services_.begin(), services_.end(),
+                           [rds_pid](const TsService& s) { return rds_pid && s.rds_pid == rds_pid; });
+    return it == services_.end() ? nullptr : &*it;
+}
+
+uint16_t TsMuxer::rdsPid(uint16_t sid) const {
+    auto it = sid_to_index_.find(sid);
+    return it == sid_to_index_.end() ? 0 : services_[it->second].rds_pid;
+}
+
+bool TsMuxer::ownsRds(uint16_t sid) const {
+    const TsService* owner = rdsOwner(rdsPid(sid));
+    return owner && owner->sid == sid;
+}
+
+// The time of the audio of a service: that of its last frame put out, as the services
+// of an ensemble need not be on one time line; if it has none yet, the time that came last
+int64_t TsMuxer::ownTime(const TsService& svc) const {
     auto it = audio_streams_.find(svc.audio_pid);
-    return it != audio_streams_.end() && it->second.out_pts >= 0 ? it->second.out_pts : pts;
+    return it != audio_streams_.end() && it->second.out_pts >= 0 ? it->second.out_pts : pts_;
 }
 
 void TsMuxer::updateServiceLabel(uint16_t sid, const std::string& name) {
@@ -121,15 +141,17 @@ void TsMuxer::updateAudioInfo(uint16_t sid, uint8_t aac_profile, uint8_t aac_typ
 void TsMuxer::showRadioTextPart(RadioText& rt, size_t part) {
     rt.part = part;
     rt.text = rt.parts[part].text;
-    rt.ab = !rt.ab;  // a new text: receivers start it anew
-    rt.frame = uecpRadioTextFrame(rt.text, rt.ab);
+    rt.fresh = true;
+    rt.frame = uecpRadioTextFrame(rt.text, true);
     rt.plus_frame = uecpRtPlusFrame(rtPlusTags(rt.parts[part], rt.tags), rt.item_toggle, rt.item_running);
-    rt.sent_pts = -1;
+    rt.sent = -1;
 }
 
 void TsMuxer::setRadioText(uint16_t sid, const std::string& text) {
+    const uint16_t pid = rdsPid(sid);
+    if (!pid) return;
     std::vector<RdsText> parts = rdsRadioTextParts(text);
-    auto& rt = radio_text_[sid];
+    auto& rt = radio_text_[pid];
     bool same = parts.size() == rt.parts.size() && !rt.frame.empty();
     for (size_t i = 0; same && i < parts.size(); i++) same = parts[i].text == rt.parts[i].text;
     std::vector<uint8_t> label = uecpLabelFrame(text);
@@ -138,7 +160,7 @@ void TsMuxer::setRadioText(uint16_t sid, const std::string& text) {
         if (label != rt.label_frame) {   // (the same in the RDS character set, not as it is)
             rt.label_frame = std::move(label);
             rt.dab_frames = std::move(dab);   // (its tags were about the other text)
-            rt.sent_pts = -1;
+            rt.sent = -1;
         }
         return;
     }
@@ -146,15 +168,15 @@ void TsMuxer::setRadioText(uint16_t sid, const std::string& text) {
     rt.label_frame = std::move(label);
     rt.dab_frames = std::move(dab);
     rt.tags.clear();  // the tags were about the old text
-    rt.part_pts = -1;
+    rt.part_since = -1;
     if (rt.parts.empty()) {
         // no text: an empty RadioText
         rt.part = 0;
         rt.text.clear();
-        rt.ab = !rt.ab;
-        rt.frame = uecpRadioTextFrame(rt.text, rt.ab);
+        rt.fresh = true;
+        rt.frame = uecpRadioTextFrame(rt.text, true);
         rt.plus_frame.clear();
-        rt.sent_pts = -1;
+        rt.sent = -1;
         return;
     }
     showRadioTextPart(rt, 0);
@@ -162,7 +184,7 @@ void TsMuxer::setRadioText(uint16_t sid, const std::string& text) {
 
 void TsMuxer::setRadioTextPlus(uint16_t sid, const std::string& text, const std::vector<std::array<uint8_t, 3>>& tags,
                                bool item_toggle, bool item_running) {
-    auto it = radio_text_.find(sid);
+    auto it = radio_text_.find(rdsPid(sid));
     if (it == radio_text_.end()) return;
     RadioText& rt = it->second;
     std::vector<RdsText> parts = rdsRadioTextParts(text);
@@ -172,7 +194,11 @@ void TsMuxer::setRadioTextPlus(uint16_t sid, const std::string& text, const std:
     rt.tags = tags;
     rt.item_toggle = item_toggle;
     rt.item_running = item_running;
-    std::vector<uint8_t> frame = uecpRtPlusFrame(rtPlusTags(rt.parts[rt.part], tags), item_toggle, item_running);
+    std::vector<RtPlusTag> own = rtPlusTags(rt.parts[rt.part], tags);
+    // The tags were withdrawn while the text stays. Receivers would show the
+    // ones they have until the next text; an empty tag tells them to stop
+    if (own.empty() && !rt.plus_frame.empty()) own.push_back({});
+    std::vector<uint8_t> frame = uecpRtPlusFrame(own, item_toggle, item_running);
     // the label again, and the tags as they are behind it
     std::vector<uint8_t> dab = uecpDabLabelFrame(text);
     std::vector<uint8_t> command = uecpDlPlusFrame(tags, item_toggle, item_running);
@@ -180,13 +206,15 @@ void TsMuxer::setRadioTextPlus(uint16_t sid, const std::string& text, const std:
     if (frame == rt.plus_frame && dab == rt.dab_frames) return;
     rt.plus_frame = std::move(frame);
     rt.dab_frames = std::move(dab);
-    rt.sent_pts = -1;
+    rt.sent = -1;
 }
 
 void TsMuxer::setSlide(uint16_t sid, const uint8_t* data, size_t len) {
+    const uint16_t pid = rdsPid(sid);
+    if (!pid) return;
     uint32_t hash = 2166136261u;
     for (size_t i = 0; i < len; i++) hash = (hash ^ data[i]) * 16777619u;
-    auto& s = slides_[sid];
+    auto& s = slides_[pid];
     if (!s.frames.empty() && s.hash == hash) return;   // the slide that is on, again
     uint8_t id = static_cast<uint8_t>(s.id + 1);
     std::vector<std::vector<uint8_t>> frames = uecpSlideFrames(id, data, len);
@@ -201,7 +229,7 @@ void TsMuxer::setSlide(uint16_t sid, const uint8_t* data, size_t len) {
     s.frames = std::move(frames);
     s.frames.insert(s.frames.end(), std::make_move_iterator(file.begin()), std::make_move_iterator(file.end()));
     s.next = 0;
-    s.sent_pts = -1;
+    s.sent = -1;
     s.rds2_slide = slide;
     s.rds2_used = static_cast<uint16_t>(s.rds2_used | 1u << slide);
     s.rds2_version[slide] = version;
@@ -212,23 +240,21 @@ void TsMuxer::setSlide(uint16_t sid, const uint8_t* data, size_t len) {
 }
 
 void TsMuxer::dropSlide(uint16_t sid) {
-    auto it = slides_.find(sid);
+    auto it = slides_.find(rdsPid(sid));
     if (it == slides_.end()) return;
     // (its numbers go on: a receiver may still have the slide)
     Slide& s = it->second;
     s.frames.clear();
     s.next = 0;
-    s.sent_pts = -1;
+    s.sent = -1;
     s.rds2_directory.clear();
     s.rds2_pending.clear();
-    s.rds2_directory_pts = -1;
+    s.rds2_directory_sent = -1;
 }
 
-void TsMuxer::outputSlides(int64_t pts) {
-    for (auto& [sid, s] : slides_) {
-        auto it = sid_to_index_.find(sid);
-        if (it == sid_to_index_.end() || !services_[it->second].rds_pid) continue;
-        if (s.next >= s.frames.size() && !s.frames.empty() && pts - s.sent_pts >= SLIDE_REPEAT_PTS)
+void TsMuxer::outputSlides() {
+    for (auto& [pid, s] : slides_) {
+        if (s.next >= s.frames.size() && !s.frames.empty() && clock_ - s.sent >= SLIDE_REPEAT_PTS)
             s.next = 0;   // again, for receivers that were not there
         // a few frames per tick: a slide of 12 kB is out within half a second
         std::vector<uint8_t> pes;
@@ -236,21 +262,19 @@ void TsMuxer::outputSlides(int64_t pts) {
             pes.insert(pes.end(), s.frames[s.next].begin(), s.frames[s.next].end());
         }
         if (!pes.empty() && s.next >= s.frames.size()) {
-            s.sent_pts = pts;
+            s.sent = clock_;
             if (!s.rds2_pending.empty()) {   // the file of the new slide is out: it is on now
                 s.rds2_directory = std::move(s.rds2_pending);
                 s.rds2_pending.clear();
-                s.rds2_directory_pts = -1;
+                s.rds2_directory_sent = -1;
             }
         }
-        if (!s.rds2_directory.empty() &&
-            (s.rds2_directory_pts < 0 || pts - s.rds2_directory_pts >= SLIDESHOW_DIRECTORY_PTS)) {
+        if (!s.rds2_directory.empty() && due(s.rds2_directory_sent, SLIDESHOW_DIRECTORY_PTS)) {
             pes.insert(pes.end(), s.rds2_directory.begin(), s.rds2_directory.end());
-            s.rds2_directory_pts = pts;
         }
         if (pes.empty()) continue;
-        const TsService& svc = services_[it->second];
-        outputPes(svc.rds_pid, pes.data(), pes.size(), ownTime(svc, pts), false, 0, 0xBD);
+        const TsService* svc = rdsOwner(pid);
+        if (svc) outputPes(pid, pes.data(), pes.size(), ownTime(*svc), false, 0, 0xBD);
     }
 }
 
@@ -259,32 +283,35 @@ void TsMuxer::setNowPlaying(uint16_t sid, const std::string& title, const std::s
 }
 
 void TsMuxer::setTraffic(uint16_t sid, bool tp, bool ta) {
+    if (!ownsRds(sid)) return;
     uint8_t flags = static_cast<uint8_t>((tp ? 0x02 : 0) | (ta ? 0x01 : 0));
     // (a service that never had TP or TA goes on without the frame)
-    auto it = radio_text_.find(sid);
+    auto it = radio_text_.find(rdsPid(sid));
     if (!flags && (it == radio_text_.end() || it->second.traffic_frame.empty())) return;
-    auto& rt = radio_text_[sid];
+    auto& rt = radio_text_[rdsPid(sid)];
     if (!rt.traffic_frame.empty() && rt.traffic == flags) return;
     rt.traffic = flags;
     rt.traffic_frame = uecpTrafficFrame(tp, ta);
-    rt.sent_pts = -1;
+    rt.sent = -1;
 }
 
 void TsMuxer::setProgrammeType(uint16_t sid, uint8_t pty) {
+    if (!ownsRds(sid)) return;
     // (a service that never had one goes on without the frame)
-    auto it = radio_text_.find(sid);
+    auto it = radio_text_.find(rdsPid(sid));
     if (!pty && (it == radio_text_.end() || it->second.pty_frame.empty())) return;
-    auto& rt = radio_text_[sid];
+    auto& rt = radio_text_[rdsPid(sid)];
     if (!rt.pty_frame.empty() && rt.pty == pty) return;
     rt.pty = pty;
     rt.pty_frame = uecpPtyFrame(pty);
-    rt.sent_pts = -1;
+    rt.sent = -1;
 }
 
 void TsMuxer::setOtherTraffic(uint16_t sid, const std::set<uint16_t>& on) {
-    auto it = radio_text_.find(sid);
+    if (!ownsRds(sid)) return;
+    auto it = radio_text_.find(rdsPid(sid));
     if (on.empty() && (it == radio_text_.end() || it->second.other_traffic.empty())) return;
-    auto& rt = radio_text_[sid];
+    auto& rt = radio_text_[rdsPid(sid)];
     bool changed = false;
     for (auto& [pi, now] : rt.other_traffic) {
         if (now && !on.count(pi)) {
@@ -299,25 +326,24 @@ void TsMuxer::setOtherTraffic(uint16_t sid, const std::set<uint16_t>& on) {
             changed = true;
         }
     }
-    if (changed) rt.sent_pts = -1;
+    if (changed) rt.sent = -1;
 }
 
-void TsMuxer::outputRadioTexts(int64_t pts) {
-    for (auto& [sid, rt] : radio_text_) {
+void TsMuxer::outputRadioTexts() {
+    for (auto& [pid, rt] : radio_text_) {
         // a long label: its next part when this one was on long enough
-        if (rt.parts.size() > 1 && rt.part_pts >= 0 && pts - rt.part_pts >= RADIO_TEXT_PART_PTS) {
+        if (rt.parts.size() > 1 && rt.part_since >= 0 && clock_ - rt.part_since >= RADIO_TEXT_PART_PTS) {
             showRadioTextPart(rt, (rt.part + 1) % rt.parts.size());
-            rt.part_pts = -1;
+            rt.part_since = -1;
         }
-        if (rt.sent_pts >= 0 && pts - rt.sent_pts < RADIO_TEXT_REPEAT_PTS) continue;
-        auto it = sid_to_index_.find(sid);
-        if (it == sid_to_index_.end() || !services_[it->second].rds_pid) continue;
-        if (rt.part_pts < 0) rt.part_pts = pts;
-        // stamped with the time of its own audio; when to send goes by the tick
+        const TsService* svc = rdsOwner(pid);
+        if (!svc || !due(rt.sent, RADIO_TEXT_REPEAT_PTS)) continue;
+        if (rt.part_since < 0) rt.part_since = clock_;
+        // stamped with the time of its own audio; the clock only decides when to send
         std::vector<uint8_t> frames = rt.traffic_frame;
         frames.insert(frames.end(), rt.pty_frame.begin(), rt.pty_frame.end());
         for (auto o = rt.other_traffic.begin(); o != rt.other_traffic.end();) {
-            std::vector<uint8_t> f = uecpEonTrafficFrame(sid, o->first, true, o->second);
+            std::vector<uint8_t> f = uecpEonTrafficFrame(svc->sid, o->first, true, o->second);
             frames.insert(frames.end(), f.begin(), f.end());
             o = o->second ? std::next(o) : rt.other_traffic.erase(o);   // an ended one once
         }
@@ -325,9 +351,12 @@ void TsMuxer::outputRadioTexts(int64_t pts) {
         frames.insert(frames.end(), rt.plus_frame.begin(), rt.plus_frame.end());
         frames.insert(frames.end(), rt.label_frame.begin(), rt.label_frame.end());
         frames.insert(frames.end(), rt.dab_frames.begin(), rt.dab_frames.end());
-        const TsService& svc = services_[it->second];
-        outputPes(svc.rds_pid, frames.data(), frames.size(), ownTime(svc, pts), false, 0, 0xBD);
-        rt.sent_pts = pts;
+        outputPes(pid, frames.data(), frames.size(), ownTime(*svc), false, 0, 0xBD);
+        if (rt.fresh) {
+            // from now on it is a repetition of the same text
+            rt.fresh = false;
+            rt.frame = uecpRadioTextFrame(rt.text, false);
+        }
     }
 }
 
@@ -399,94 +428,82 @@ void TsMuxer::outputSdt() {
     }
 }
 
-// Helper to build one EIT p/f section
 void TsMuxer::updateSchedule(uint16_t service_id, const EpgSchedule& schedule) {
-    if (schedule.programmes.empty()) return;
+    // A guide may also be about services of other ensembles
+    if (!sid_to_index_.count(service_id)) return;
 
-    // The service id comes from a file name in the stream: only so many
-    // schedules are kept (the ones of services this TS has go out)
-    if (service_schedules_.size() >= MAX_SCHEDULES && !service_schedules_.count(service_id)) {
-        return;
+    // The period the schedule is for. If it does not name one, that is the period of its
+    // programmes.
+    time_t from = schedule.scope_start, until = schedule.scope_end;
+    if (!from || until <= from) {
+        time_t first = 0, last = 0;
+        for (const auto& p : schedule.programmes) {
+            if (p.start_time <= 0) continue;
+            if (!first || p.start_time < first) first = p.start_time;
+            last = std::max<time_t>(last, p.start_time + (p.open_end ? 1 : std::max(p.duration_seconds, 1)));
+        }
+        if (!from) from = first;
+        if (until <= from) until = last;
     }
 
-    // Merge programmes into existing schedule (EHB sends partial schedules)
-    auto& existing = service_schedules_[service_id];
-    existing.service_id = schedule.service_id;
-    existing.service_name = schedule.service_name;
-    existing.last_update = schedule.last_update;
+    // The schedule is complete for this period, so everything that is there now goes: a
+    // programme that was moved or cancelled is simply missing from it. The texts are
+    // kept as far as the EIT has room for them. (By start time, because only one
+    // programme can begin at a time.)
+    EpgSchedule& held = service_schedules_[service_id];
+    held.service_id = service_id;
+    std::map<time_t, EpgProgramme> list;
+    for (const auto& p : held.programmes) {
+        if (p.start_time < from || p.start_time >= until) list.emplace(p.start_time, p);
+    }
+    constexpr int LONGEST = 99 * 3600 + 59 * 60 + 59;   // the EIT has two digits for the hours
+    for (const auto& p : schedule.programmes) {
+        if (p.start_time <= 0) continue;
+        EpgProgramme kept;
+        kept.name = eitText(p.name);
+        kept.description = eitText(p.description);
+        kept.start_time = p.start_time;
+        kept.duration_seconds = std::clamp(p.duration_seconds, 0, LONGEST);
+        kept.open_end = p.open_end;
+        list[p.start_time] = std::move(kept);
+    }
+
+    // A programme that the guide only calls very long ends where the next one begins
+    for (auto it = list.begin(); it != list.end(); ++it) {
+        if (!it->second.open_end) continue;
+        constexpr time_t DAY = 86400;
+        const auto next = std::next(it);
+        it->second.duration_seconds = static_cast<int>(next == list.end() ? DAY : std::min(DAY, next->first - it->first));
+    }
+
+    // Programmes that are over are dropped, or the schedule (and the EIT, which is
+    // sent every few seconds) would grow as long as the stream runs. This goes by
+    // the system clock only if the schedule is a current one, not when a recording
+    // of last year is played. If there are still too many, those furthest in the
+    // future go, or the oldest ones of a recording.
+    const time_t past = time(nullptr) - SCHEDULE_PAST_SECONDS;
+    const bool of_now = !list.empty() && list.rbegin()->first > past;
+    while (of_now && list.begin()->first + list.begin()->second.duration_seconds < past) list.erase(list.begin());
+    while (list.size() > MAX_PROGRAMMES) list.erase(of_now ? std::prev(list.end()) : list.begin());
+
+    // The table only gets a new version if its contents have changed. That version
+    // begins with the next round of the EIT
+    std::vector<EpgProgramme> programmes;
+    programmes.reserve(list.size());
+    for (auto& [start, p] : list) programmes.push_back(std::move(p));
+    bool changed = !std::equal(programmes.begin(), programmes.end(), held.programmes.begin(), held.programmes.end(),
+                               [](const EpgProgramme& a, const EpgProgramme& b) {
+                                   return a.start_time == b.start_time && a.duration_seconds == b.duration_seconds &&
+                                          a.name == b.name && a.description == b.description;
+                               });
+    held.programmes = std::move(programmes);
     // the language its texts are in, when the guide says it
-    if (!schedule.language.empty() && existing.language != schedule.language) {
-        existing.language = schedule.language;
+    if (!schedule.language.empty() && held.language != schedule.language) {
+        held.language = schedule.language;
+        changed = true;
+    }
+    if (changed) {
         schedule_changed_[service_id] = true;
-    }
-
-    // Add new programmes; one with the start time of one that is there
-    // replaces it when it says something else (a corrected title or
-    // duration). A duration of 86400 is the "all day" placeholder that is
-    // cut to the next start below: not a change.
-    for (const auto& prog : schedule.programmes) {
-        bool found = false;
-        for (auto& existing_prog : existing.programmes) {
-            if (existing_prog.start_time == prog.start_time) {
-                found = true;
-                if (existing_prog.name != prog.name || existing_prog.description != prog.description ||
-                    (prog.duration_seconds != 86400 && existing_prog.duration_seconds != prog.duration_seconds)) {
-                    existing_prog = prog;
-                    schedule_changed_[service_id] = true;
-                }
-                break;
-            }
-        }
-        if (!found) {
-            existing.programmes.push_back(prog);
-            // Mark that this service has pending changes
-            schedule_changed_[service_id] = true;
-        }
-    }
-
-    // Sort by start_time for proper EPG ordering and duration adjustment
-    std::sort(existing.programmes.begin(), existing.programmes.end(),
-        [](const EpgProgramme& a, const EpgProgramme& b) {
-            return a.start_time < b.start_time;
-        });
-
-    // What is over goes, or the schedule (and the EIT sent every few seconds)
-    // grows as long as the stream runs. By the clock only when the schedule
-    // is of now (not when a recording of last year is played); the oldest
-    // when there are too many all the same.
-    auto& progs = existing.programmes;
-    size_t drop = 0;
-    time_t now = time(nullptr);
-    if (!progs.empty() && progs.back().start_time > now - SCHEDULE_PAST_SECONDS) {
-        while (drop < progs.size() &&
-               progs[drop].start_time + progs[drop].duration_seconds < now - SCHEDULE_PAST_SECONDS) {
-            drop++;
-        }
-    }
-    if (progs.size() - drop > MAX_PROGRAMMES) {
-        drop = progs.size() - MAX_PROGRAMMES;
-    }
-    if (drop) {
-        progs.erase(progs.begin(), progs.begin() + drop);
-        schedule_changed_[service_id] = true;
-    }
-
-    // Adjust "all day" placeholder durations (86400 = 24 hours, mapped from DAB EPG max ~18:12)
-    // to end at the start of the next event
-    for (size_t i = 0; i < existing.programmes.size(); i++) {
-        auto& prog = existing.programmes[i];
-        if (prog.duration_seconds == 86400 && i + 1 < existing.programmes.size()) {
-            // There's a next event - adjust duration to end at its start
-            time_t next_start = existing.programmes[i + 1].start_time;
-            if (next_start > prog.start_time) {
-                prog.duration_seconds = static_cast<int>(next_start - prog.start_time);
-                schedule_changed_[service_id] = true;
-            }
-        }
-    }
-
-    // Mark that we have pending changes - will be applied at next carousel cycle
-    if (schedule_changed_[service_id]) {
         eit_carousel_pending_ = true;
     }
 }
@@ -648,19 +665,19 @@ void TsMuxer::flushLatm(uint16_t pid, AudioStream& st) {
 void TsMuxer::feedAudioFrame(uint16_t sid, const uint8_t* data, size_t len, int64_t pts) {
     auto it = sid_to_index_.find(sid);
     if (it == sid_to_index_.end() || len == 0) return;
-
-    tick(pts);
+    const uint16_t pid = services_[it->second].audio_pid;
+    advance(pid, pts);
 
     // Buffer audio frames for PES aggregation (reduces overhead like FFmpeg)
-    bufferFrame(services_[it->second].audio_pid, data, len, pts, &TsMuxer::flushAudio);
+    bufferFrame(pid, data, len, pts, &TsMuxer::flushAudio);
 }
 
 void TsMuxer::feedLatmFrame(uint16_t sid, const uint8_t* data, size_t len, int64_t pts) {
     auto it = sid_to_index_.find(sid);
     if (it == sid_to_index_.end() || len == 0 || !services_[it->second].latm_pid) return;
-
-    tick(pts);
-    bufferFrame(services_[it->second].latm_pid, data, len, pts, &TsMuxer::flushLatm);
+    const uint16_t pid = services_[it->second].latm_pid;
+    advance(pid, pts);
+    bufferFrame(pid, data, len, pts, &TsMuxer::flushLatm);
 }
 
 void TsMuxer::bufferFrame(uint16_t pid, const uint8_t* data, size_t len, int64_t pts,
@@ -767,48 +784,62 @@ void TsMuxer::outputEitPresentFollowing() {
     }
 }
 
+void TsMuxer::tick(uint16_t sid, int64_t pts) {
+    const auto it = sid_to_index_.find(sid);
+    if (it != sid_to_index_.end()) advance(services_[it->second].audio_pid, pts);
+}
+
 void TsMuxer::tick(int64_t pts) {
-    outputRadioTexts(pts);
-    outputSlides(pts);
+    advance(0, pts);
+}
+
+bool TsMuxer::due(int64_t& sent, int64_t interval) const {
+    if (sent >= 0 && clock_ - sent < interval) return false;
+    sent = clock_;
+    return true;
+}
+
+void TsMuxer::advance(uint16_t pid, int64_t pts) {
+    pts_ = pts;
+    int64_t step = 0;
+    bool leads = true;
+    if (clock_ < 0) {
+        clock_ = 0;
+    } else if (pid == leader_) {
+        step = pts - leader_pts_;
+    } else {
+        int64_t& from = followers_.try_emplace(pid, pts).first->second;
+        from = std::min(from, pts);
+        step = pts - from;
+        leads = step > SILENT_PTS;
+    }
+    if (leads) {
+        // (when a time line leaps or starts anew, that is not how much time has passed)
+        clock_ += std::clamp<int64_t>(step, 0, SILENT_PTS);
+        leader_ = pid;
+        leader_pts_ = pts;
+        followers_.clear();
+    }
+
+    outputRadioTexts();
+    outputSlides();
     refreshEitFlags();
 
-    // Time-based PSI output (DVB compliant: PAT/PMT every 500ms, SDT every 2s)
-    // Track maximum PTS seen to handle multi-service streams where each service has different PTS
-    if (pts > last_psi_pts_) {
-        bool output_psi = (last_psi_pts_ < 0) || (pts - last_psi_pts_ >= PSI_INTERVAL_PTS);
-        if (output_psi) {
-            last_psi_pts_ = pts;
-            outputPat();
-            for (const auto& s : services_) {
-                outputPmt(s);
-            }
-
-            // SDT every 2 seconds (DVB max interval)
-            if (last_sdt_pts_ < 0 || pts - last_sdt_pts_ >= SDT_INTERVAL_PTS) {
-                last_sdt_pts_ = pts;
-                outputSdt();
-            }
-        }
+    // (DVB asks for the PAT and the PMTs every 500 ms, for the SDT every 2 s)
+    if (due(psi_sent_, PSI_INTERVAL_PTS)) {
+        outputPat();
+        for (const auto& s : services_) outputPmt(s);
+        if (due(sdt_sent_, SDT_INTERVAL_PTS)) outputSdt();
     }
 
     // The time of the ensemble, as long as it sends one
-    if (utc_ms_ >= 0 && pts > last_tdt_pts_ && (last_tdt_pts_ < 0 || pts - last_tdt_pts_ >= TDT_INTERVAL_PTS)) {
-        last_tdt_pts_ = pts;
-        outputSection(PID_TDT, buildTdtSection(utc_ms_ / 1000));
-    }
+    if (utc_ms_ >= 0 && due(tdt_sent_, TDT_INTERVAL_PTS)) outputSection(PID_TDT, buildTdtSection(utc_ms_ / 1000));
 
-    // What is on now and next, every 2 s
-    if (pts > last_pf_pts_ && (last_pf_pts_ < 0 || pts - last_pf_pts_ >= EIT_PF_INTERVAL_PTS)) {
-        last_pf_pts_ = pts;
-        outputEitPresentFollowing();
-    }
+    // What is on now and next
+    if (due(pf_sent_, EIT_PF_INTERVAL_PTS)) outputEitPresentFollowing();
 
-    // EIT schedule carousel - output complete table periodically: by the
-    // time of the stream, the same for one service as for forty
-    if (pts > last_eit_pts_ && (last_eit_pts_ < 0 || pts - last_eit_pts_ >= EIT_INTERVAL_PTS)) {
-        last_eit_pts_ = pts;
-        outputEitScheduleCarousel();
-    }
+    // The whole EIT schedule: by the time of the stream, however many services there are
+    if (due(eit_sent_, EIT_INTERVAL_PTS)) outputEitScheduleCarousel();
 }
 
 // FfmpegTsMuxer compatibility: feed by subchannel_id

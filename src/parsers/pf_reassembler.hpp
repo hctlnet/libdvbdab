@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace dvbdab {
@@ -12,9 +13,6 @@ namespace dvbdab {
 // AF are never more than this, and never more than this many
 constexpr size_t MAX_PF_PAYLOAD = 65536;
 constexpr uint32_t MAX_PF_FRAGMENTS = 1024;
-// AFs being collected at a time (the fragments of an AF come one after the
-// other; a few are open at a time when packets come out of order)
-constexpr size_t MAX_PF_COLLECTORS = 32;
 
 // PF (Protocol Fragment) packet header - ETSI TS 102 821
 struct PF_Header {
@@ -31,25 +29,13 @@ struct PF_Header {
     bool valid;
 };
 
-// Single PF fragment collector (for one Pseq)
-struct PF_Collector {
+// An AF packet put together from its fragments
+struct AF_Packet {
     uint16_t pseq = 0;
-    uint32_t fcount = 0;
-    uint32_t fragments_collected = 0;
-    size_t bytes = 0;           // of the fragments collected
-    bool fec = false;           // FEC enabled flag
-    uint8_t rsk = 0;            // RS k (data bytes per chunk)
-    uint8_t rsz = 0;            // RS z (trailing bytes to remove)
-    bool processed = false;
-    std::map<uint32_t, std::vector<uint8_t>> fragments;  // findex -> data
-};
-
-// An AF of which fragments did not come (no FEC): the bytes of the ones that
-// came at their place, the others zero
-struct PF_Partial {
-    uint16_t pseq = 0;
-    std::vector<uint8_t> data;
-    std::vector<std::pair<size_t, size_t>> valid;   // [begin, end) that came
+    bool first = false;      // the first one of a stream, or the first after its numbers began anew
+    bool complete = false;   // all fragments came
+    std::vector<uint8_t> data;                       // zeros where a fragment did not come
+    std::vector<std::pair<size_t, size_t>> valid;    // the ranges [begin, end) that came
 
     // whether the bytes [begin, end) came
     bool covers(size_t begin, size_t end) const {
@@ -59,7 +45,15 @@ struct PF_Partial {
     }
 };
 
-// PF fragment reassembly manager
+// Puts the AF packets of a stream together from their fragments and hands them
+// out one by one, in the order of their numbers.
+//
+// A fragment of a later AF packet does not mean that an earlier one is over: a
+// sender may interleave the fragments of several AF packets (TS 102 821, 7.4.3),
+// and a network may swap packets. But fragments with the same index follow the
+// order of the AF packets. Whatever is missing of one is therefore lost as soon
+// as the second one after it has got as far. Until then, the ones behind it
+// wait.
 class PF_Reassembler {
 public:
     PF_Reassembler();
@@ -68,30 +62,50 @@ public:
     // Parse PF header from packet
     bool parse_pf_header(const uint8_t* pkt, size_t len, PF_Header& hdr);
 
-    // Add a fragment, returns complete AF packet data if all fragments received
-    const uint8_t* add_fragment(const PF_Header& hdr, const uint8_t* pkt, size_t len, size_t& af_len);
+    // Take the fragment of a packet whose header has been parsed. Call take()
+    // afterwards until it returns false.
+    void add_fragment(const PF_Header& hdr, const uint8_t* pkt, size_t len);
 
-    // After add_fragment(): an older AF that stays incomplete (a fragment of a
-    // later one came: the fragments of an AF come one after the other), as far
-    // as it came; it is done then. false: none (any more). Only AFs without FEC.
-    bool take_partial(PF_Partial& out);
-
-    // The sequence number is far behind the latest one seen (not merely a
-    // packet that came out of order): the counter of the sender started anew
-    bool behind(uint16_t pseq) const {
-        if (newest_pseq_ < 0) return false;
-        uint16_t age = static_cast<uint16_t>(newest_pseq_ - pseq);
-        return age >= 16 && age < 32768;
-    }
+    // The next AF packet; false if there is none at the moment. An incomplete
+    // one has the data that came. (With FEC there are no incomplete ones,
+    // because the data is spread over all fragments.)
+    bool take(AF_Packet& out);
 
 private:
-    int32_t newest_pseq_ = -1;   // the latest sequence number seen
-    uint16_t plen_ = 0;          // payload length of a fragment but the last
+    // An AF packet waits for its fragments until the one this many later has
+    // got as far ...
+    static constexpr int64_t AFS_AHEAD = 2;
+    // ... but never for longer than this many AF packets (0.8 s)
+    static constexpr int64_t AFS_OPEN = 32;
+    // This many packets in a row with a number far behind start a new count
+    static constexpr int BEHIND_MAX = 8;
 
-    std::map<uint16_t, PF_Collector> collectors_;
-    std::vector<uint8_t> af_buffer_;
+    struct Collector {
+        uint32_t fcount = 0;
+        size_t bytes = 0;           // of the fragments collected
+        bool fec = false;           // FEC enabled flag
+        uint8_t rsk = 0;            // RS k (data bytes per chunk)
+        uint8_t rsz = 0;            // RS z (trailing bytes to remove)
+        std::map<uint32_t, std::vector<uint8_t>> fragments;  // findex -> data
 
-    void cleanup_old_collectors();
+        bool complete() const { return fcount && fragments.size() == fcount; }
+        // the last of the fragments that have not come (there must be one)
+        uint32_t last_missing() const;
+        // whether the sender has got as far as this fragment
+        bool reached(uint32_t findex) const;
+    };
+
+    bool overdue(int64_t number, const Collector* c) const;
+    bool join(const Collector& c, AF_Packet& out) const;
+    bool join_fec(const Collector& c, AF_Packet& out) const;
+    bool join_partial(const Collector& c, AF_Packet& out) const;
+
+    // By the number of the AF packet, counted on beyond its 16 bits
+    std::map<int64_t, Collector> collectors_;
+    int64_t newest_ = -1;    // the highest number seen (-1: none yet)
+    int64_t next_ = -1;      // the number that is handed out next (-1: the first complete one)
+    int behind_ = 0;         // packets in a row with a number far behind
+    uint16_t plen_ = 0;      // payload length of a fragment but the last
 };
 
 } // namespace dvbdab

@@ -244,13 +244,13 @@ int EnsembleManager::processEtiFrame(uint16_t pid, const uint8_t* eti_ni, size_t
     // Use PID as key (ip=pid, port=0) for ETI-NA streams
     StreamKey key{static_cast<uint32_t>(pid), 0};
 
-    // A frame that came through ETI-NA or TS NI is what the TS packets
-    // made of it: with a packet lost it is too short, two frames in one, or
-    // out of step. Its CRCs say so. With a wrong header nothing in it can
-    // be trusted: dropped. With a right header and wrong data its
-    // subchannels count as lost in this frame (the decoders keep their time
-    // line), and its FIC is not read - but for the checked callback they are
-    // damaged: DAB+ corrects them with the RS code of its superframes.
+    // A frame that came through ETI-NA or TS NI has a hole where a TS packet
+    // was lost, and wrong bytes where one was damaged. Its two CRCs tell. If
+    // that of the header is wrong, nothing in the frame can be trusted, and it
+    // is dropped. If only that of the data is wrong, the FIC is not read, and
+    // the callback decides what to do with the subchannels: the one for checked
+    // frames gets them as damaged, because DAB+ audio and data groups have
+    // checks of their own, while the older one gets them as lost.
     int check = checkEtiFrame(eti_ni, len);
     eti_checked_++;
     if (check == 1) {

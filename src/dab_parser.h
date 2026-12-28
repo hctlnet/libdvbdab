@@ -9,7 +9,8 @@
  * - Ensemble information (EId, label)
  * - Service information (SId, labels, audio/data type)
  * - Subchannel configuration (bitrate, protection)
- * - EPG subchannel detection (FIG 0/13)
+ * - Details of a service: language, programme type, announcements, a
+ *   programme guide in its X-PAD
  *
  * FIG types parsed:
  * - FIG 0/0: Ensemble information
@@ -18,9 +19,9 @@
  * - FIG 0/5: Service component language
  * - FIG 0/9: Country, LTO and international table
  * - FIG 0/10: Date and time
+ * - FIG 0/13: User application information (the programme guide)
  * - FIG 0/17: Programme type
- * - FIG 0/8: Service component linkage
- * - FIG 0/13: User application information (EPG detection)
+ * - FIG 0/18, 0/19: Announcement support, announcements on air
  * - FIG 1/0: Ensemble label
  * - FIG 1/1: Service label
  *
@@ -122,7 +123,8 @@ public:
 
     /// The date and time the ensemble sends (FIG 0/10): UTC in milliseconds
     /// since 1970 as of the FIC frame `frame` (frames() counts them, 24 ms
-    /// apart). false when none came yet.
+    /// apart). false when none came yet; from a sender that only gives hours and
+    /// minutes, the time is known once the minute has changed.
     bool utc(int64_t& utc_ms, int64_t& frame) const {
         if (utc_frame_ < 0) return false;
         utc_ms = utc_ms_;
@@ -142,9 +144,6 @@ public:
         utc_ms = utc_ms_ + (fic_frame_ - utc_frame_) * 24;
         return true;
     }
-
-    /// Get EPG subchannel(s) detected from FIG 0/13 + FIG 0/8
-    const std::vector<int>& get_epg_subchannels() const { return epg_subchannels_; }
 
 private:
     void process_fic(const uint8_t* fic_data, int fic_len, int mode_id);
@@ -170,19 +169,9 @@ private:
     struct ServiceInfo {
         uint32_t sid;
         int primary_subch;
-        int secondary_subch;
     };
     std::map<uint32_t, ServiceInfo> service_map_;
-
-    struct PacketModeInfo {
-        int subchid;
-        int packet_addr;
-        int dscty;
-        bool dg_flag;
-    };
-    std::map<int, PacketModeInfo> packet_mode_map_;
-
-    std::vector<int> epg_subchannels_;
+    static constexpr size_t MAX_SERVICES = 253;   // as many as the PAT of a TS has room for
 
     std::map<uint32_t, std::string> service_labels_;
     std::string ensemble_label_;
@@ -241,8 +230,17 @@ private:
     std::map<int, int64_t> subch_seen_;
     uint32_t revision_ = 0;
 
+    // What the FIC says about a service or a subchannel, and the FIC frame it was last in
+    template <class T> struct Told {
+        T value{};
+        int64_t frame{0};
+    };
     // Announcement support of a service (FIG 0/18): its ASu flags and clusters
-    std::map<uint32_t, std::pair<uint16_t, std::vector<uint8_t>>> announcement_support_;
+    struct AnnouncementSupport {
+        uint16_t types{0};
+        std::vector<uint8_t> clusters;
+    };
+    std::map<uint32_t, Told<AnnouncementSupport>> announcement_support_;
     // Announcements on air (FIG 0/19), by cluster; one that is not repeated
     // for ANNOUNCEMENT_TIMEOUT_FRAMES is over (it is sent at least once a
     // second while it lasts, EN 300 401 clause 8.1.6.2; its end may be lost)
@@ -256,12 +254,12 @@ private:
     static constexpr int64_t ANNOUNCEMENT_TIMEOUT_FRAMES = 209;   // 5 s
     void expire_announcements();
     // The X-PAD application type of the programme guide of a service (FIG 0/13)
-    std::map<uint32_t, uint8_t> xpad_spi_;
+    std::map<uint32_t, Told<uint8_t>> xpad_spi_;
 
     // Language of a subchannel (FIG 0/5), programme type of a service (FIG 0/17)
-    std::map<int, uint8_t> subch_language_;
-    std::map<uint32_t, uint8_t> pty_static_;
-    std::map<uint32_t, uint8_t> pty_dynamic_;
+    std::map<int, Told<uint8_t>> subch_language_;
+    std::map<uint32_t, Told<uint8_t>> pty_static_;
+    std::map<uint32_t, Told<uint8_t>> pty_dynamic_;
 
     // FIG 0/9
     bool has_country_ = false;
@@ -273,6 +271,7 @@ private:
     int64_t utc_ms_ = 0;
     int64_t utc_frame_ = -1;
     bool utc_long_ = false;
+    int64_t utc_minute_ = 0;   // of the last short form (minutes since 1970)
 };
 
 } // namespace dvbdab

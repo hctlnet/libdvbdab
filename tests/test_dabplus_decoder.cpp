@@ -5,10 +5,12 @@
 #include "../src/output/dabplus_decoder.hpp"
 #include "../src/utils/crc_utils.hpp"
 #include "../src/utils/rs_dabplus.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using namespace dvbdab;
@@ -20,20 +22,31 @@ static void check(bool ok, const char* what) {
     if (!ok) failures++;
 }
 
-// A superframe of a subchannel of 24 kbit/s (72 bytes per frame) or more: 48
-// kHz with SBR, so 3 AUs; their bytes are `fill`, their CRCs right
-static std::vector<uint8_t> superframe(uint8_t fill, size_t fs = 72) {
+// A superframe of a subchannel of 24 kbit/s (72 bytes per frame) or more, at 48
+// kHz: with SBR 3 AUs, else 6; their bytes are `fill`, their CRCs right. An AU
+// with a PAD begins with it (as the bytes of its data stream element).
+static std::vector<uint8_t> superframe(uint8_t fill, size_t fs = 72, bool sbr = true,
+                                       const std::vector<std::vector<uint8_t>>& pads = {}) {
     const size_t audio = fs * 5 - (fs / 3 / 8) * 10;  // without the RS parity
     std::vector<uint8_t> sf(fs * 5, 0);
-    sf[2] = 0x60;                                // dac_rate, sbr_flag: 3 AUs
-    const size_t start[4] = {6, 6 + (audio - 6) / 3, 6 + (audio - 6) * 2 / 3, audio};
-    // au_start of AU 2 and 3: 12 bits each from bit 24
-    sf[3] = start[1] >> 4;
-    sf[4] = static_cast<uint8_t>((start[1] & 0x0F) << 4 | (start[2] >> 8));
-    sf[5] = start[2] & 0xFF;
-    for (int i = 0; i < 3; i++) {
+    sf[2] = sbr ? 0x60 : 0x40;                   // dac_rate, sbr_flag
+    const size_t aus = sbr ? 3 : 6, head = sbr ? 6 : 11;
+    std::vector<size_t> start;
+    for (size_t i = 0; i <= aus; i++) start.push_back(head + (audio - head) * i / aus);
+    // the starts of the second AU and the ones after it: 12 bits each from bit 24
+    for (size_t i = 1; i < aus; i++) {
+        const size_t bit = 24 + (i - 1) * 12;
+        for (size_t b = 0; b < 12; b++)
+            if (start[i] >> (11 - b) & 1) sf[(bit + b) / 8] |= static_cast<uint8_t>(0x80 >> (bit + b) % 8);
+    }
+    for (size_t i = 0; i < aus; i++) {
         size_t len = start[i + 1] - start[i];
         for (size_t k = 0; k + 2 < len; k++) sf[start[i] + k] = fill;
+        if (i < pads.size() && !pads[i].empty()) {
+            sf[start[i]] = 0x80;
+            sf[start[i] + 1] = static_cast<uint8_t>(pads[i].size());
+            std::copy(pads[i].begin(), pads[i].end(), sf.begin() + static_cast<std::ptrdiff_t>(start[i] + 2));
+        }
         uint16_t c = static_cast<uint16_t>(~crc16_ccitt(sf.data() + start[i], len - 2));
         sf[start[i] + len - 2] = c >> 8;
         sf[start[i] + len - 1] = c & 0xFF;
@@ -57,20 +70,35 @@ static void with_parity(std::vector<uint8_t>& sf, size_t fs = 72) {
     }
 }
 
-// feeds superframes 0..count-1 (the bytes of superframe `bad` changed at
-// `at`, its frames `damaged` or not) and counts what comes out
+// Feeds superframes with their RS parity, some of them with bytes changed at these
+// places, and keeps the AUs that come out: their slot, and whether each has the bytes
+// it was sent with
 struct Run {
-    size_t aus = 0;
+    std::vector<int64_t> slots;
+    size_t aus = 0, wrong = 0;
+    int64_t frame = 0;
+    int sent = 0;
+    bool sbr = true;
     DabPlusDecoder d{24};
-    Run() { d.setTimedCallback([this](const uint8_t*, size_t, int64_t) { aus++; }); }
-    void feed(int count, int bad, const std::vector<size_t>& at, bool damaged) {
-        int64_t fn = 0;
-        for (int sfn = 0; sfn < count; sfn++) {
-            auto sf = superframe(static_cast<uint8_t>(sfn + 1));
+    Run() {
+        d.setTimedCallback([this](const uint8_t* au, size_t len, int64_t slot) {
+            aus++;
+            slots.push_back(slot);
+            for (size_t i = 7; i < len; i++)
+                if (au[i] != static_cast<uint8_t>(sent)) {
+                    wrong++;
+                    break;
+                }
+        });
+    }
+    void feed(int count, const std::vector<size_t>& at = {}, unsigned lost_frames = 0) {
+        for (int i = 0; i < count; i++) {
+            sent++;
+            auto sf = superframe(static_cast<uint8_t>(sent), 72, sbr);
             with_parity(sf);
-            if (sfn == bad)
-                for (size_t a : at) sf[a] ^= 0x5A;
-            for (int f = 0; f < 5; f++, fn++) d.feedFrame(sf.data() + f * 72, 72, fn, damaged && sfn == bad);
+            for (size_t a : at) sf[a] ^= 0x5A;
+            for (unsigned f = 0; f < 5; f++, frame++)
+                if (!(lost_frames >> f & 1)) d.feedFrame(sf.data() + f * 72, 72, frame);
         }
     }
 };
@@ -192,29 +220,127 @@ int main() {
               "RS(120,110): 0 to 5 wrong bytes in a code word corrected, 6 refused, none wrongly");
     }
     {
-        // a frame that came damaged: the RS code of the whole superframe
-        // corrects it; the same errors in a frame that came right are not
-        // looked for, and the CRC of the AUs drops them
-        std::vector<size_t> at = {72 + 10, 72 + 40, 3 * 72 + 5, 3 * 72 + 33, 3 * 72 + 60};
-        Run fixed, plain;
-        fixed.feed(6, 2, at, true);
-        plain.feed(6, 2, at, false);
-        check(fixed.aus == 18 && fixed.d.getCrcErrors() == 0 && fixed.d.getRsCorrected() == 5 && fixed.d.getRsFailed() == 0,
-              "a damaged superframe: its RS code corrects the bytes, all its AUs come out");
-        check(plain.aus < 18 && plain.d.getCrcErrors() > 0 && plain.d.getRsCorrected() == 0,
-              "frames that came right are not corrected: wrong bytes in them are dropped by the AU CRC");
+        // wrong bytes, wherever they come from: the RS code of the whole superframe corrects
+        // them. A superframe in which everything is right is not looked at.
+        Run r;
+        r.feed(2);
+        check(r.aus == 6 && r.d.getRsCorrected() == 0, "superframes without errors");
+        r.feed(1, {72 + 10, 72 + 40, 3 * 72 + 5, 3 * 72 + 33, 3 * 72 + 60});
+        check(r.aus == 9 && r.wrong == 0 && r.d.getCrcErrors() == 0 && r.d.getRsCorrected() == 5 && r.d.getRsFailed() == 0,
+              "five wrong bytes in a superframe: all its AUs come out, and all are right");
+        r.feed(1, {355});
+        check(r.aus == 12 && r.d.getRsCorrected() == 5, "a wrong byte in the parity alone does not matter");
+        r.feed(2);
+        check(r.aus == 18 && r.d.getSyncLosses() == 0, "and on it goes");
     }
     {
-        // the header of a damaged superframe: corrected by the RS code, the
-        // alignment kept; one it cannot correct loses that superframe only
-        Run repaired, beyond;
-        repaired.feed(6, 2, {2, 3}, true);
-        // six wrong bytes in code word 0 (bytes 0, 3, 6 ... of the superframe), the header among them
-        beyond.feed(6, 2, {0, 3, 6, 9, 12, 15}, true);
-        check(repaired.aus == 18 && repaired.d.getHeadersRepaired() == 1 && repaired.d.getSyncLosses() == 0,
-              "a damaged header: the RS code corrects it, the superframe comes out");
-        check(beyond.aus == 15 && beyond.d.getRsFailed() >= 1 && beyond.d.getSyncLosses() == 0,
-              "a damaged header the code cannot correct: that superframe is lost, the alignment stays");
+        // more than the code corrects: six wrong bytes in one of the three code words, all in
+        // the second AU. The other AUs stay as they came.
+        Run r;
+        r.sbr = false;   // (so that the ones after it count)
+        std::vector<size_t> at;
+        for (size_t k = 0; k < 6; k++) at.push_back(69 + 3 * k);
+        r.feed(1);
+        r.feed(1, at);
+        check(r.aus == 11 && r.wrong == 0 && r.d.getCrcErrors() == 1 && r.d.getRsFailed() == 1 && r.d.getAusLost() == 0,
+              "an AU beyond correction is dropped, the others come out");
+        check(r.slots == std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11}, "in their slots");
+    }
+    {
+        // the header: corrected by the RS code, the alignment kept; one it cannot correct loses
+        // that superframe only, and so does one of a superframe with a lost frame
+        Run r;
+        r.feed(1);
+        r.feed(1, {2, 3});
+        check(r.aus == 6 && r.wrong == 0 && r.d.getHeadersRepaired() == 1, "a damaged header: the superframe comes out");
+        r.feed(1, {0, 3, 6, 9, 12, 15});
+        check(r.aus == 6 && r.d.getRsFailed() == 1 && r.d.getAusLost() == 3, "one the code cannot correct: it is lost");
+        r.feed(1);
+        r.feed(1, {4}, 1u << 3);
+        r.feed(1, {4});
+        r.feed(1, {}, 1);
+        r.feed(1, {4});
+        check(r.aus == 15 && r.wrong == 0 && r.d.getSyncLosses() == 0 && r.d.getSuperframesNoHeader() == 1,
+              "the superframes after it are whole, even if their own header needs correction");
+    }
+    {
+        // superframes begin somewhere else: the sender has started anew, and its frames go on
+        // without a gap
+        Run r;
+        r.feed(3);
+        auto cut = superframe(4);
+        for (size_t f = 0; f < 3; f++) r.d.feedFrame(cut.data() + f * 72, 72, r.frame++);
+        r.feed(3);
+        check(r.aus == 9 + 1 + 6 && r.wrong == 0 && r.d.getSyncLosses() == 1,
+              "a new alignment costs one superframe, and what is missing of the one that was cut");
+        r.feed(2);
+        check(r.aus == 9 + 1 + 12, "and no other");
+    }
+    {
+        // frames of zeros satisfy the Fire code, but are no header
+        Run r;
+        const std::vector<uint8_t> zeros(72, 0);
+        for (int i = 0; i < 7; i++) r.d.feedFrame(zeros.data(), 72, r.frame++);
+        r.feed(2);
+        check(r.aus == 6 && r.d.getSyncLosses() == 0, "a subchannel that begins with zeros");
+        // padding: the last frames of a superframe begin with zeros, its header is damaged
+        std::vector<uint8_t> quiet = superframe(0);
+        with_parity(quiet);
+        quiet[3] ^= 0x10;
+        for (size_t f = 0; f < 5; f++) r.d.feedFrame(quiet.data() + f * 72, 72, r.frame++);
+        r.sent++;
+        check(r.aus == 9 && r.d.getHeadersRepaired() == 1 && r.d.getSyncLosses() == 0,
+              "zeros within a superframe with a damaged header are not taken for the next one");
+        r.feed(1);
+        check(r.aus == 12, "which comes where it is due");
+    }
+    {
+        // a lost frame: with SBR the AUs after it wait for the next superframe, without they go on
+        for (const bool sbr : {true, false}) {
+            Run r;
+            r.sbr = sbr;
+            r.feed(1);
+            r.feed(1, {}, 1u << 1);   // bytes 72 to 143: of the second AU, without SBR also of the third
+            r.feed(1);
+            const auto expected = sbr ? std::vector<int64_t>{0, 1, 2, 6, 7, 8} : std::vector<int64_t>{0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+            std::vector<int64_t> got = r.slots;
+            // (the first AU of the damaged superframe reaches into the lost frame or not)
+            got.erase(std::remove_if(got.begin(), got.end(), [&](int64_t s) { return s == (sbr ? 3 : 6); }), got.end());
+            check(got == expected, sbr ? "with SBR nothing of the superframe after a lost AU" : "without SBR every AU that came whole");
+        }
+    }
+    {
+        // the PAD of the AUs that are left out with SBR: their label is whole all the same
+        const std::string text = "A label in three AUs of a superframe";
+        std::vector<std::vector<uint8_t>> pads;
+        for (size_t i = 0; i < 3; i++) {
+            const std::string part = text.substr(i * 12, 12);
+            std::vector<uint8_t> x = {static_cast<uint8_t>(4 << 5 | 2), 0,
+                                      static_cast<uint8_t>((i == 0 ? 0x40 : 0) | (i == 2 ? 0x20 : 0) | (part.size() - 1)),
+                                      static_cast<uint8_t>(i << 4)};
+            x.insert(x.end(), part.begin(), part.end());
+            const uint16_t c = crc16_ccitt_xor(x.data() + 2, x.size() - 2);
+            x.push_back(static_cast<uint8_t>(c >> 8));
+            x.push_back(static_cast<uint8_t>(c));
+            std::vector<uint8_t> pad(x.rbegin(), x.rend());
+            pad.push_back(0x20);   // F-PAD: variable X-PAD
+            pad.push_back(0x02);   // with contents indicators
+            pads.push_back(pad);
+        }
+        DabPlusDecoder d(48);
+        std::string label;
+        size_t aus = 0;
+        d.setTimedCallback([&](const uint8_t*, size_t, int64_t) { aus++; });
+        d.setDLSCallback([&](const std::string& t) { label = t; });
+        int64_t frame = 0;
+        for (size_t hit : {size_t(0), size_t(1)}) {
+            auto sf = superframe(9, 144, true, pads);
+            with_parity(sf, 144);
+            // beyond correction, in the AU with this number, behind its PAD
+            for (size_t k = 0; k < 6; k++) sf[6 + 218 * hit + 60 + 6 * k] ^= 0xFF;
+            for (size_t f = 0; f < 5; f++) d.feedFrame(sf.data() + f * 144, 144, frame++);
+        }
+        check(aus == 1 && label == text, "the label comes together from AUs whose audio is left out");
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

@@ -3,6 +3,106 @@
 What each version changed for a user of the library. The versions are the
 tags of the repository.
 
+## 2.14.0
+
+Input
+- ETI-NA and TS NI: the continuity counter of the TS packets is watched, and
+  zeros take the place of packets that are missing. A lost packet now damages
+  only the frame it was part of. Before, it moved everything behind it: every
+  loss cost about eight frames of all services in ETI-NA, a longer disturbance
+  could leave a stream silent for good, and a single wrong padding byte at the
+  start was enough to never find a frame at all. With one packet in a thousand
+  lost, about 99.6 % of the frames arrive instead of 59 to 74 %. The statistics
+  have the number of missing packets, `ts_packets_missing`
+  (`DVBDAB_HAVE_TS_LOSS`).
+- The streamer finds the layout of an ETI-NA stream by itself. `eti_padding` is
+  a hint that saves it a search; `eti_bit_offset` and `eti_inverted` are no
+  longer used.
+- The scanner reads ETI-NA and TS NI with the same code as the streamer. It
+  finds an ensemble in a stream with losses, too, and a TS NI ensemble whatever
+  the value of its frame counter is when the scan begins.
+- EDI: the PF fragments of several AF packets may arrive interleaved and in any
+  order. A lost fragment costs only the services whose bytes were in it, and
+  not the AF packets around it. Two AF packets that arrive in the wrong order
+  no longer move all later time stamps by six seconds. When a fragment is
+  missing, the frames behind it wait up to about 70 ms for it.
+- FIC: labels that belong to another ensemble or to an FM service, and user
+  applications of the next configuration, are no longer mixed into the
+  ensemble. A label in UCS-2 no longer loses a last character whose second byte
+  is 0x20. Announcement support is read with more than seven clusters, too.
+- Language, programme type, announcement support and the programme guide in the
+  X-PAD are dropped when the ensemble has not repeated them for twelve seconds.
+  Before, a subchannel kept the language of the service that had left it, and a
+  static programme type hid the dynamic one forever.
+- A service whose audio is under access control (CA flag of FIG 0/2) is no
+  longer listed: the library cannot decode it.
+- A sender that gives its time in hours and minutes only (the short form of FIG
+  0/10): the time is taken over when the minute changes. It used to be up to a
+  minute slow.
+- An ensemble has at most 253 services, as many as fit into a PAT.
+
+Audio
+- The Reed-Solomon code of the DAB+ superframes is used whenever something in a
+  superframe is wrong, not only for frames whose ETI CRC has failed. A receiver
+  that builds ETI frames from what it has decoded itself, such as DAB from an
+  antenna, gives them CRCs that match even if bytes are wrong. With one wrong
+  byte in each superframe, 38 % of the AUs came out; now all of them do.
+- Without SBR, the AUs behind a lost one are put out as well. A superframe with
+  a damaged header no longer costs the synchronisation.
+- Transcoding: when the decoder refuses a run of AUs, they become silence of
+  their length. The time stamps used to run at twice the speed.
+
+Labels, slides and programme guide
+- X-PAD fields without a contents indicator list are read in full. They continue
+  the last application of the field before, also after a frame without data and
+  in short X-PAD. The slides and the guide of stations that leave out the list
+  never arrived.
+- Labels: the control characters for line and word breaks are understood in
+  every character set. A UTF-8 label with a wrong or incomplete character is
+  shown as far as it can be read instead of not at all. A new label with the
+  toggle bit of the old one is no longer mixed with it and does not take over
+  its DL Plus tags. The positions of these tags count the characters as they
+  were sent.
+- The files of the programme guide are recognised by their MOT content type, and
+  they say themselves which services they are for; their names only count when
+  nothing else does. A new file replaces everything in the period it covers, so
+  programmes that were moved or cancelled disappear. A programme with several
+  times appears at each of them. A guide in the X-PAD is also read on
+  application type 12.
+- MOT: the carousels of several packet addresses on one subchannel are kept
+  apart, hundreds of objects may be interleaved, a header may come in several
+  segments, and an object whose size is not the one its header names is dropped.
+- Logos: images that turn out not to be logos no longer use up the memory for
+  those that are, and a service that joins later gets its logos and its guide.
+- The guide of services that are not in the TS is not kept, and there is a
+  limit to everything that is collected from a stream.
+
+Output
+- Tables and RDS go on when a service leaves whose time line was ahead of the
+  others (DAB+ in ADTS next to DAB). They used to stop for as long as it was
+  ahead.
+- Services that share a subchannel share its RDS stream. The programme type and
+  the traffic information in it are those of the first service. When that one
+  leaves, the stream goes on; it used to end with it.
+- EIT: a long guide is divided into as many sections as it needs, each of them
+  with a number of its own. "Now" and "next" are right after a change.
+
+Tools and tests
+- `edi_info` and `edi_extract` read EDI with the checked reader of the library
+  and recognise DAB+ by its Fire code.
+- The fuzz harnesses reach the ETI-NA and TS NI input, MOT carousels and the
+  programme guide, with seeds made by `fuzz/make_seeds.py`.
+
+C++ API
+- Removed: `etina_pipeline.hpp`; `DABParser::get_epg_subchannels()` and
+  `DABStreamParser::get_epg_subchannels()`, which were always empty;
+  `DabStreamProcessor::flushEarlySchedules()`; from `PacketDecoder` the
+  callback and the entries of the MOT directory, `prbs_descramble()` and the
+  packet structures.
+- New: `parsers/mot_decoder.hpp`, which has `MOTHeaderInfo` and the reassembly
+  of MOT objects. `PacketDecoder::feedSubchannelData()` takes the data of
+  exactly one frame.
+
 ## 2.13.1
 
 Output

@@ -69,7 +69,11 @@ struct TsService {
     uint8_t rds_pty{0};        ///< its programme type as RDS has it (FIG 0/17 with the RDS table), 0 = none
 };
 
-/// The PAT: every service with the PID of its PMT
+/// The number of services a TS can have here: the PAT is a single section, and
+/// a section of at most 1024 bytes has no room for more
+inline constexpr size_t MAX_TS_SERVICES = 253;
+
+/// The PAT: every service with the PID of its PMT (the first MAX_TS_SERVICES)
 std::vector<uint8_t> buildPatSection(uint16_t tsid, uint8_t version, const std::vector<TsService>& services);
 
 /// The PMT of a service, in its pmt_version: its audio (which carries the
@@ -84,10 +88,16 @@ std::vector<std::vector<uint8_t>> buildSdtSections(uint16_t tsid, uint16_t onid,
                                                    const std::vector<TsService>& services,
                                                    const std::string& default_provider);
 
+/// A title or a description as the EIT has it: an event has room for this many
+/// bytes of each, and no character is cut
+inline constexpr size_t EIT_TEXT_MAX = 120;
+std::string eitText(const std::string& text);
+
 /// The EIT schedule (table 0x50) of one service with these programmes, in
-/// sections of at most 4096 bytes; none without programmes. The texts are
-/// in `language` (ISO 639-2; "und" when empty), and every event has
-/// `content` as its content_descriptor when that is not 0.
+/// sections of at most 4096 bytes; none without programmes. A table has at
+/// most 256 sections: programmes for which there is no room are left out.
+/// The texts are in `language` (ISO 639-2; "und" when empty), and every event
+/// has `content` as its content_descriptor when that is not 0.
 std::vector<std::vector<uint8_t>> buildEitScheduleSections(uint16_t service_id, uint16_t tsid, uint16_t onid,
                                                            uint8_t version,
                                                            const std::vector<EpgProgramme>& programmes,

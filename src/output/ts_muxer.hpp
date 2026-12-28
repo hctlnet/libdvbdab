@@ -137,10 +137,14 @@ public:
     void feedAudioFrame(uint8_t subchannel_id, const uint8_t* data, size_t len, int64_t pts);
 
     /**
-     * @brief The time line of the output reached pts, with no audio frame
-     *        put out (one not wanted): PAT, PMT, SDT and EIT go out on time
+     * @brief Lets time go on without an audio frame in the output, for a service
+     *        that is not wanted: PAT, PMT, SDT and EIT still go out on time
+     * @param sid The service that frame is of
      * @param pts Presentation timestamp in 90kHz units (real time)
      */
+    void tick(uint16_t sid, int64_t pts);
+
+    /// The same without any service
     void tick(int64_t pts);
 
     /// @}
@@ -155,6 +159,11 @@ public:
      *        goes whole next to it, as a DAB dynamic label message of UECP.
      * @param sid  Service ID
      * @param text The label (UTF-8)
+     *
+     * Services that share a subchannel share its RDS stream. The label, its
+     * tags and the slide belong to the subchannel and stay when one of the
+     * services goes. What RDS can only say once per programme - TP, TA, EON and
+     * PTY, see below - is that of the first service.
      */
     void setRadioText(uint16_t sid, const std::string& text);
 
@@ -194,9 +203,13 @@ public:
     void setNowPlayingBySubch(uint8_t subchannel_id, const std::string& title, const std::string& artist = "");
 
     /**
-     * @brief Update EPG schedule (triggers EIT schedule regeneration)
-     * @param service_id Service ID
-     * @param schedule   Full schedule with programmes
+     * @brief Sets what the programme guide says about a service, for the EIT
+     * @param service_id Service ID; ignored if the TS does not have it
+     * @param schedule   Its programmes, and the period the schedule is for
+     *
+     * Everything the service has in this period is replaced. A schedule without
+     * a period is for the time from the start of its first programme to the end
+     * of its last one. Programmes outside the period stay.
      */
     void updateSchedule(uint16_t service_id, const EpgSchedule& schedule);
 
@@ -283,8 +296,8 @@ private:
     void outputPes(uint16_t pid, const uint8_t* data, size_t len, int64_t pts, bool insert_pcr, int64_t pcr,
                    uint8_t stream_id = 0xC0);
 
-    // The RadioText of the services that have one: due ones out at pts
-    void outputRadioTexts(int64_t pts);
+    // Sends the RadioText of every RDS stream for which it is due
+    void outputRadioTexts();
 
     // Write single TS packet
     void writePacket(const uint8_t* packet);
@@ -311,13 +324,18 @@ private:
     uint8_t pat_version_{0};
     uint8_t sdt_version_{0};
 
-    // RadioText per service: the UECP frame of its text, when it went out last
+    // An RDS stream belongs to the first of the services that share its PID
+    const TsService* rdsOwner(uint16_t rds_pid) const;
+    bool ownsRds(uint16_t sid) const;
+    uint16_t rdsPid(uint16_t sid) const;       // 0 = the service has none
+
+    // RadioText per RDS stream: the UECP frame of its text, when it went out last
     struct RadioText {
         std::vector<RdsText> parts;  // the label as RadioTexts: one, or several for a long one
         size_t part{0};              // the one that is on
-        int64_t part_pts{-1};        // since when (-1: not sent yet)
+        int64_t part_since{-1};      // since when (-1: not sent yet)
         std::string text;            // the part that is on, in the RDS character set
-        bool ab{false};              // A/B flag, changes with the text
+        bool fresh{false};           // not sent yet: its first frame changes the A/B flag
         std::vector<uint8_t> frame;
         std::vector<uint8_t> plus_frame;  // its RT+ tags, when it has some
         std::vector<uint8_t> label_frame; // the whole label, for receivers that know that
@@ -332,16 +350,15 @@ private:
         // the DL Plus tags of the label ({content type, start, length - 1} in its characters)
         std::vector<std::array<uint8_t, 3>> tags;
         bool item_toggle{false}, item_running{false};
-        int64_t sent_pts{-1};        // -1 = due
+        int64_t sent{-1};            // when it went out (-1 = due)
     };
     std::map<uint16_t, RadioText> radio_text_;
     static constexpr int64_t RADIO_TEXT_REPEAT_PTS = 3 * 90000;  // again after 3 s
     static constexpr int64_t RADIO_TEXT_PART_PTS = 6 * 90000;    // a part of a long label is on for 6 s
     void showRadioTextPart(RadioText& rt, size_t part);
 
-    // The slide of a service that is on, in UECP frames for its RDS stream:
-    // sent a few frames per tick, and again every SLIDE_REPEAT_PTS for
-    // receivers that came later
+    // The slide that is on, in UECP frames, per RDS stream: sent a few frames per
+    // tick, and again every SLIDE_REPEAT_PTS for receivers that came later
     // The frames are those of the "dl" pieces and then those of the RDS2 file
     // of the slide (rds_uecp.hpp). The directory of the RDS2 slideshow says
     // which slide is on: sent every SLIDESHOW_DIRECTORY_PTS, and for a new
@@ -351,22 +368,20 @@ private:
         uint32_t hash{0};
         std::vector<std::vector<uint8_t>> frames;
         size_t next{0};           // the next frame to send; frames.size() = all sent
-        int64_t sent_pts{-1};     // when the last one of them went out
+        int64_t sent{-1};         // when the last one of them went out
         uint8_t rds2_slide{15};   // the RDS2 slide of the image (0..15; the first one is 0)
         uint16_t rds2_used{0};    // the slides that had an image, one bit each
         std::array<uint8_t, 16> rds2_version{};   // the version of the image of each slide
         bool rds2_toggle{false};
         std::vector<uint8_t> rds2_directory;      // assignment and directory trigger, in UECP frames
         std::vector<uint8_t> rds2_pending;        // those of the new slide, until its file is out
-        int64_t rds2_directory_pts{-1};
+        int64_t rds2_directory_sent{-1};
     };
     std::map<uint16_t, Slide> slides_;
     static constexpr int64_t SLIDE_REPEAT_PTS = 20 * 90000;
     static constexpr int64_t SLIDESHOW_DIRECTORY_PTS = 2 * 90000;   // F.8.1: at least every 5 s
     static constexpr size_t SLIDE_FRAMES_PER_PES = 5;
-    void outputSlides(int64_t pts);
-
-    // PCR tracking - use global timeline for multi-program sync
+    void outputSlides();
 
     // Audio frame buffering for PES aggregation (reduces overhead, improves playback)
     // - of an audio stream, by its PID: services that share a subchannel
@@ -379,8 +394,8 @@ private:
         int64_t out_pts{-1};    // of the last frame put out, -1 = none
     };
     std::map<uint16_t, AudioStream> audio_streams_;
-    bool usesPid(uint16_t pid) const;             // whether a service has this audio stream
-    int64_t ownTime(const TsService& svc, int64_t pts) const;
+    bool usesPid(uint16_t pid) const;             // whether a service has this stream
+    int64_t ownTime(const TsService& svc) const;
     static constexpr int64_t PES_TARGET_PTS = 5400;   // a PES of 60 ms at least (and a PCR within 100 ms)
     static constexpr int64_t PCR_LEAD_PTS = 36000;    // the PCR is 400 ms before the PTS
     static constexpr size_t PES_TARGET_SIZE = 1400;  // Target ~1400 bytes per PES (FFmpeg uses ~1355)
@@ -396,11 +411,29 @@ private:
     void bufferFrame(uint16_t pid, const uint8_t* data, size_t len, int64_t pts,
                      void (TsMuxer::*flush)(uint16_t, AudioStream&));
 
-    // Time-based PSI output (PAT/PMT every 230ms, SDT every ~667ms)
-    int64_t last_psi_pts_{-1};  // Last PTS when PSI was output (-1 = not yet)
+    // The clock by which tables, RadioTexts and slides are sent (90 kHz). The time lines
+    // of the audio streams need not agree: in ADTS a DAB+ AU counts 1024 samples instead
+    // of its 960, each stream may end or start anew, and all the AUs of a superframe come
+    // at once. The clock therefore follows the steps of a single stream, the one that
+    // leads. When that one falls silent, the first of the others that has gone on for
+    // SILENT_PTS since then takes over.
+    void advance(uint16_t pid, int64_t pts);   // the stream on this PID (0 = none) reached pts
+    // (longer than two superframes, so that losing one does not make a stream count as silent)
+    static constexpr int64_t SILENT_PTS = 22500;
+    int64_t clock_{-1};                        // -1 = not started
+    uint16_t leader_{0};                       // the PID of the stream that leads
+    int64_t leader_pts_{0};                    // and the time it reached
+    std::map<uint16_t, int64_t> followers_;    // the others: where each of them went on after that
+    int64_t pts_{-1};                          // the last PTS the clock was advanced with
+
+    // Last output of the tables, by the clock (-1 = not yet): PAT/PMT every 230 ms, SDT
+    // every ~667 ms
+    int64_t psi_sent_{-1};
     static constexpr int64_t PSI_INTERVAL_PTS = 20700;  // 230ms in 90kHz PTS units
     static constexpr int64_t SDT_INTERVAL_PTS = 60000;  // ~667ms in 90kHz PTS units
-    int64_t last_sdt_pts_{-1};
+    int64_t sdt_sent_{-1};
+    // Whether something that was last sent at `sent` is due again. If so, `sent` becomes now
+    bool due(int64_t& sent, int64_t interval) const;
 
     // EIT schedule storage
     std::map<uint16_t, EpgSchedule> service_schedules_;
@@ -408,7 +441,7 @@ private:
     std::map<uint16_t, bool> schedule_changed_;  // Track if schedule changed since last carousel
     bool eit_carousel_pending_{false};  // True when there are pending changes to apply
     static constexpr int64_t EIT_INTERVAL_PTS = 10 * 90000;  // the whole schedule every 10 s
-    int64_t last_eit_pts_{-1};
+    int64_t eit_sent_{-1};
 
     // EIT present/following: what was sent last per service, to know when
     // it changes (the events by their start time, 0 = none)
@@ -420,15 +453,14 @@ private:
     };
     std::map<uint16_t, PresentFollowing> eit_pf_;
     static constexpr int64_t EIT_PF_INTERVAL_PTS = 2 * 90000;
-    int64_t last_pf_pts_{-1};
+    int64_t pf_sent_{-1};
 
     // TDT: the time of the ensemble, when it sends one
     static constexpr int64_t TDT_INTERVAL_PTS = 5 * 90000;
     int64_t utc_ms_{-1};
-    int64_t last_tdt_pts_{-1};
-    static constexpr size_t MAX_SCHEDULES = 256;         // services with a schedule
+    int64_t tdt_sent_{-1};
     static constexpr size_t MAX_PROGRAMMES = 1024;       // of one service
-    static constexpr time_t SCHEDULE_PAST_SECONDS = 6 * 3600;  // kept after its end
+    static constexpr time_t SCHEDULE_PAST_SECONDS = 6 * 3600;  // how long a programme is kept after its end
 };
 
 } // namespace dvbdab

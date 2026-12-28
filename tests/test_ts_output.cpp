@@ -15,6 +15,7 @@
 #include <ctime>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 using namespace dvbdab;
@@ -187,8 +188,9 @@ static std::vector<uint8_t> eti(int fct, const std::vector<std::vector<uint8_t>>
 
 // a superframe of a 24 kbit/s DAB+ subchannel at 48 kHz with SBR (5 frames
 // of 72 bytes, 3 AUs); flags: the byte with dac_rate, sbr_flag,
-// aac_channel_mode and ps_flag
-static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags) {
+// aac_channel_mode and ps_flag; pad: the PAD of the first AU, in a data
+// stream element at its start
+static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags, const std::vector<uint8_t>& pad = {}) {
     const size_t fs = 72, audio = fs * 5 - 3 * 10;
     std::vector<uint8_t> sf(fs * 5, 0);
     sf[2] = flags;
@@ -199,6 +201,11 @@ static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags) {
     for (int i = 0; i < 3; i++) {
         size_t len = start[i + 1] - start[i];
         for (size_t k = 0; k + 2 < len; k++) sf[start[i] + k] = fill;
+        if (i == 0 && !pad.empty()) {
+            sf[start[0]] = 0x80;
+            sf[start[0] + 1] = static_cast<uint8_t>(pad.size());
+            std::copy(pad.begin(), pad.end(), sf.begin() + static_cast<long>(start[0]) + 2);
+        }
         uint16_t c = crc16_ccitt_xor(sf.data() + start[i], len - 2);
         sf[start[i] + len - 2] = c >> 8;
         sf[start[i] + len - 1] = c & 0xFF;
@@ -208,6 +215,23 @@ static std::vector<uint8_t> superframe(uint8_t fill, uint8_t flags) {
     sf[0] = crc >> 8;
     sf[1] = crc & 0xFF;
     return sf;
+}
+
+// a dynamic label of up to 16 characters as the PAD of one AU: X-PAD with a
+// contents indicator list (type 2, 24 bytes), written back to front, and F-PAD
+static std::vector<uint8_t> label_pad(const std::string& text) {
+    std::vector<uint8_t> group = {static_cast<uint8_t>(0x60 | (text.size() - 1)), 0x00};   // the one segment, EBU Latin
+    group.insert(group.end(), text.begin(), text.end());
+    const uint16_t c = crc16_ccitt_xor(group.data(), group.size());
+    group.push_back(c >> 8);
+    group.push_back(c & 0xFF);
+    std::vector<uint8_t> field = {5 << 5 | 2, 0x00};
+    field.insert(field.end(), group.begin(), group.end());
+    field.resize(26, 0);
+    std::vector<uint8_t> pad(field.rbegin(), field.rend());
+    pad.push_back(0x20);   // variable X-PAD
+    pad.push_back(0x02);   // with a contents indicator list
+    return pad;
 }
 
 static void add_services(DabStreamProcessor& p, int n) {
@@ -721,6 +745,105 @@ int main() {
         check(times("COVER-TWO") > 0, "from taken to all taken the slide stays");
     }
 
+    {
+        // Frames that come twice, in the wrong order or not at all: the time line is
+        // that of the frame counter. (A late frame is lost, the audio has gone on.)
+        DabStreamProcessor p;
+        Checker c;
+        p.setOutput([&](const uint8_t* d, size_t n) { c.feed(d, n); });
+        add_services(p, 1);
+        const int frames = 5000;   // two minutes
+        size_t lost = 0;
+        std::vector<int> order;
+        for (int i = 0; i < frames; i++) {
+            if (i % 100 == 40) order.push_back(i);                                          // twice
+            if (i % 100 == 60) { order.push_back(i + 1); order.push_back(i++); lost++; }     // two in the wrong order
+            else if (i % 100 == 80) lost++;                                                  // lost
+            else order.push_back(i);
+        }
+        for (int i : order) {
+            std::vector<uint8_t> mp2(192, 0x11);
+            if (i % 2 == 0) { mp2[0] = 0xFF; mp2[1] = 0xF5; mp2[2] = 0x84; mp2[3] = 0x00; }
+            else mp2[190] = mp2[191] = 0;
+            const auto f = eti(i % 250, {mp2});
+            p.feedEtiFrame(f.data(), f.size());
+        }
+        // (the first PTS is a second, a frame of 24 ms 2160 ticks)
+        const int64_t length = c.last_pts[0x1000] - 90000;
+        check(p.getEtiFramesLost() == lost && c.pts_back == 0 && length > (frames - 10) * 2160LL && length < frames * 2160LL,
+              "frames that come twice, late or not at all do not move the time line");
+    }
+
+    {
+        // two services on one subchannel share the RDS as they share the audio:
+        // it says what the first of them is, and goes on when that one leaves
+        DabStreamProcessor p;
+        Checker c;
+        std::vector<uint8_t> rds;
+        p.setOutput([&](const uint8_t* d, size_t n) {
+            c.feed(d, n);
+            for (size_t o = 0; o + 188 <= n; o += 188) {
+                const uint8_t* t = d + o;
+                size_t pl = (t[3] & 0x20) ? 5 + t[4] : 4;
+                if (((t[1] & 0x1F) << 8 | t[2]) == 0x1107 && pl < 188) rds.insert(rds.end(), t + pl, t + 188);
+            }
+        });
+        p.setEnsemble(0x1234, "Test Ensemble", "Test Ensemble");
+        for (int i = 0; i < 2; i++) {
+            TsService sv{};
+            sv.sid = static_cast<uint16_t>(0x1000 + i);
+            sv.pmt_pid = 0x107;
+            sv.audio_pid = 0x1007;
+            sv.rds_pid = 0x1107;
+            sv.name = "Service " + std::to_string(i);
+            sv.dabplus = true;
+            sv.subchannel_id = 0;
+            sv.bitrate = 24;
+            sv.rds_pty = i ? 10 : 1;
+            sv.announcement_support = i ? 0x0002 : 0x0004;   // the second one: road traffic
+            p.addService(sv);
+        }
+        p.startAllServices();
+        int fct = 0;
+        size_t audio = 0;
+        // (the station repeats its label, a slide came once)
+        auto play = [&](int seconds) {
+            rds.clear();
+            const size_t before = c.pes[0x1007];
+            for (int i = 0; i < seconds * 1000 / 120; i++) {
+                const auto sf = superframe(static_cast<uint8_t>(0x40 + i % 16), 0x70, label_pad("On air: Music"));
+                for (int k = 0; k < 5; k++) {
+                    const auto f = eti(fct++ % 250, {std::vector<uint8_t>(sf.begin() + k * 72, sf.begin() + k * 72 + 72)});
+                    p.feedEtiFrame(f.data(), f.size());
+                }
+            }
+            audio = c.pes[0x1007] - before;
+        };
+        auto times = [&](const std::vector<uint8_t>& what) {
+            int n = 0;
+            for (auto it = rds.begin(); (it = std::search(it, rds.end(), what.begin(), what.end())) != rds.end(); ++it) n++;
+            return n;
+        };
+        const std::string text = "On air: Music", mark = "COVER";
+        const std::vector<uint8_t> label(text.begin(), text.end()), cover(mark.begin(), mark.end());
+        // UECP: programme type (element 0x07), TA/TP (element 0x03: TP is bit 1)
+        const std::vector<uint8_t> type_0 = {0x04, 0x07, 0x00, 0x00, 1}, type_1 = {0x04, 0x07, 0x00, 0x00, 10},
+                                   tp = {0x04, 0x03, 0x00, 0x00, 0x02};
+        play(2);
+        std::vector<uint8_t> image(400, 0x20);
+        std::copy(mark.begin(), mark.end(), image.begin() + 60);
+        p.getMuxer().setSlide(0x1000, image.data(), image.size());
+        play(60);
+        check(times(label) > 0 && times(cover) > 0 && times(type_0) > 0 && !times(type_1) && !times(tp),
+              "two services on one subchannel: one RDS, with programme type and TP of the first");
+        p.removeService(0x1000);
+        play(60);
+        check(times(label) > 0 && times(cover) > 0 && !times(type_0) && times(type_1) > 0 && times(tp) > 0,
+              "the first one leaves: label and slide go on, programme type and TP are those of the second");
+        // (1500 AUs in a minute, two in a PES)
+        check(audio >= 749 && c.bad_crc == 0 && c.cc_errors == 0 && c.pts_back == 0, "and so does the audio, without a gap in the TS");
+    }
+
     if (AacTranscoder::available()) {
         // AUs the decoder gives no sound for (an END element alone):
         // silence of their length, what follows keeps its time
@@ -750,6 +873,42 @@ int main() {
         // holds some; to faad2 an AU without a channel is an error, which is silence as well
         check(last > 90000 * 208 / 10 && last <= 90000 * 21 && t.getSilentAus() + t.getDecodeErrors() == 50,
               "AUs without sound are silence of their length: the audio after them keeps its time");
+
+        // A run of AUs the decoder refuses, as a subchannel that is not AAC has them. (A decoder
+        // that is behind by an AU must not give more samples than there were AUs.)
+        for (const bool sbr : {false, true}) {
+            int64_t end = 0, slot = 0, jumps = 0;
+            AacTranscoder r(64, [&](const uint8_t*, size_t, int64_t pts) {
+                if (end && std::abs(pts - end) > 1) jumps++;
+                end = pts + 1920;   // 1024 samples at 48 kHz
+            });
+            DabPlusParams pr{};
+            pr.dac_rate = 1;
+            pr.sbr_flag = sbr;
+            uint32_t x = 1;
+            auto feed = [&](int count, bool good) {
+                for (int i = 0; i < count; i++) {
+                    std::vector<uint8_t> au = sound;
+                    if (!good) {
+                        au.resize(200);
+                        for (size_t k = 7; k < au.size(); k++) au[k] = static_cast<uint8_t>((x = x * 1103515245 + 12345) >> 16);
+                        au[7] = 0x9F;
+                    }
+                    r.feed(au.data(), au.size(), slot++, pr);
+                }
+            };
+            const auto behind = [&] { return 90000 + slot * (sbr ? 3600 : 1800) - end; };   // of the AUs that came
+            feed(200, true);
+            const int64_t at_first = behind();
+            feed(1500, false);
+            const int64_t after_run = behind();
+            const size_t refused = r.getDecodeErrors();
+            feed(200, true);
+            check(refused > 100 && at_first >= 0 && at_first < 18000 && after_run >= 0 && after_run < 18000 && behind() >= 0 &&
+                      behind() < 18000 && !jumps && r.getDecodeErrors() == refused,
+                  sbr ? "a long run of AUs that do not decode takes as long as the AUs (with SBR)"
+                      : "a long run of AUs that do not decode takes as long as the AUs");
+        }
     }
 
     {

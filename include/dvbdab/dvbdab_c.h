@@ -251,6 +251,10 @@ typedef enum {
 #define DVBDAB_HAVE_NO_FIC 1
 /* dvbdab_scanner_set_timeout(scanner, 0): a scan without a clock (2.9.1 on) */
 #define DVBDAB_HAVE_SCANNER_NO_CLOCK 1
+/* ETI-NA and TS NI: the streamer watches the continuity counter of the TS
+ * packets, so that a lost packet only damages the frames it was part of; the
+ * statistics have ts_packets_missing (2.14.0 on) */
+#define DVBDAB_HAVE_TS_LOSS 1
 #define DVBDAB_VERSION_MAJOR 2
 /* lost frames: DAB+ AUs of incomplete superframes, PTS with the gaps,
  * subchannels of EDI packets with lost fragments (2.1.0 on); the DAB+ output
@@ -258,8 +262,8 @@ typedef enum {
  * by their CRC, also of DAB, put out as RDS RadioText (2.3.0 on); the TS
  * with a PCR per service ahead of the PTS, PES by time, an SDT in sections
  * (2.4.0 on) */
-#define DVBDAB_VERSION_MINOR 13
-#define DVBDAB_VERSION_PATCH 1
+#define DVBDAB_VERSION_MINOR 14
+#define DVBDAB_VERSION_PATCH 0
 
 /* The version of the library that is linked, to compare with the macros
  * above (the version of the header the caller was built with): the
@@ -276,8 +280,12 @@ typedef struct {
     dvbdab_format_t format;     /* Stream format (ETI_NA, TSNI, IPV4) */
     uint16_t pid;               /* PID containing DAB data */
 
-    /* ETI-NA specific (only used when format == DVBDAB_FORMAT_ETI_NA) */
-    uint8_t eti_padding;        /* Leading 0xFF bytes (typically 12) */
+    /* ETI-NA specific (only used when format == DVBDAB_FORMAT_ETI_NA). The
+     * streamer finds out all of this by itself. If a padding is given here, it
+     * tries that one first and searches only when no frame comes of it. The
+     * other two fields are no longer used, because the first E1 frames tell
+     * them. */
+    uint8_t eti_padding;        /* Leading 0xFF bytes (typically 12); 0 = not known */
     uint8_t eti_bit_offset;     /* Bit position of E1 sync (0-7) */
     uint8_t eti_inverted;       /* Signal is inverted */
 
@@ -399,13 +407,17 @@ typedef struct {
     uint64_t eti_frames;         /* ETI frames that went to the services */
     uint64_t eti_frames_lost;    /* frames missing by the frame counter */
     uint64_t eti_bad_frames;     /* ETI-NA, TS NI: frames dropped for the CRC of their header */
-    uint64_t eti_bad_data;       /* ETI-NA, TS NI: frames whose data CRC failed (FIC not
-                                    read, their subchannels count as lost) */
+    uint64_t eti_bad_data;       /* ETI-NA, TS NI: frames whose data CRC failed. Their FIC is
+                                    not read, and MP2 audio counts them as lost; DAB+ and
+                                    data subchannels have checks of their own */
     uint64_t etina_resyncs;      /* ETI-NA: times the frame sync was searched anew */
     uint64_t edi_partial_frames; /* EDI: frames from AF packets with lost PF fragments */
     uint64_t ts_packets;         /* TS packets put out */
     uint32_t services;           /* services of the output */
     uint32_t services_started;   /* of them started */
+    uint64_t ts_packets_missing; /* ETI-NA, TS NI: packets of the PID that are missing
+                                    according to their continuity counter
+                                    (DVBDAB_HAVE_TS_LOSS) */
 } dvbdab_stats_t;
 
 /* output of a service */
@@ -421,7 +433,8 @@ typedef struct {
     uint64_t audio_units;        /* DAB+ AUs or MP2 frames taken out of them */
     uint64_t audio_units_lost;   /* DAB+: AUs of lost frames and of superframes without their header */
     uint64_t crc_errors;         /* DAB+: AUs dropped by their CRC */
-    uint64_t sync_losses;        /* DAB+: superframe sync lost; DAB: frames without an MP2 header */
+    uint64_t sync_losses;        /* DAB+: how often the superframes began in a new place;
+                                    DAB: frames without an MP2 header */
     uint64_t transcode_errors;   /* AUs the decoder of the transcoder refused */
     uint64_t silent_units;       /* AUs the transcoder put out as silence */
     uint64_t labels;             /* dynamic labels that came whole */

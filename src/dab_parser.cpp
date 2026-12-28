@@ -50,16 +50,17 @@ static int get_eep_bitrate(int subchsz, int protlvl) {
 }
 
 // A label of 16 bytes to UTF-8, by its character set (the same sets as
-// dynamic labels: complete EBU Latin, UCS-2, UTF-8). A set that is not
-// known is read as EBU Latin: a label with wrong letters is better than a
-// service without a name.
-static std::string dab_label_to_utf8(const char* src, size_t len, int charset) {
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(src);
+// dynamic labels: complete EBU Latin, UCS-2, UTF-8). A label in an unknown set,
+// or with bytes that do not belong to its set, is read as EBU Latin: wrong
+// letters are better than a service without a name.
+static std::string dab_label_to_utf8(const uint8_t* data, int charset) {
     std::string out;
-    if (!dabLabelToUtf8(data, len, static_cast<uint8_t>(charset), out)) {
-        out.clear();
-        dabLabelToUtf8(data, len, DAB_CHARSET_EBU_LATIN, out);
+    if (!dabLabelToUtf8(data, 16, static_cast<uint8_t>(charset), out) ||
+        out.find("\xEF\xBF\xBD") != std::string::npos) {   // U+FFFD
+        dabLabelToUtf8(data, 16, DAB_CHARSET_EBU_LATIN, out);
     }
+    // the blanks that fill it up to 16 bytes
+    out.erase(out.find_last_not_of(' ') + 1);
     return out;
 }
 
@@ -108,6 +109,7 @@ void DABParser::reset() {
     utc_ms_ = 0;
     utc_frame_ = -1;
     utc_long_ = false;
+    utc_minute_ = 0;
     no_fic_.clear();
     no_fic_frame_ = 0;
 }
@@ -240,16 +242,28 @@ bool DABParser::process_eti_frame(const uint8_t* frame, size_t len) {
     return labelled_;
 }
 
-// Services and subchannels the FIC no longer has: FIG 0/1 and 0/2 come ten
-// times a second, what was not in them for STALE_FRAMES frames is gone
+// Drops what the FIC no longer has. FIG 0/1 and 0/2 come ten times a second, and what is
+// said about a service once a second: whatever has not come for STALE_FRAMES frames is
+// gone. (By then a subchannel may belong to another service, and a sender that changes
+// from a static to a dynamic programme type does not withdraw the static one.)
 void DABParser::drop_stale() {
+    const auto drop = [this](auto& told) {
+        for (auto it = told.begin(); it != told.end();) {
+            if (fic_frame_ - it->second.frame > STALE_FRAMES) it = told.erase(it);
+            else ++it;
+        }
+    };
+    drop(subch_language_);
+    drop(pty_static_);
+    drop(pty_dynamic_);
+    drop(announcement_support_);
+    drop(xpad_spi_);
+
     for (auto it = service_map_.begin(); it != service_map_.end();) {
         auto seen = service_seen_.find(it->first);
         if (seen != service_seen_.end() && fic_frame_ - seen->second > STALE_FRAMES) {
             LOG_DEBUG(FIC, "service 0x" << std::hex << it->first << std::dec << " is gone");
             service_labels_.erase(it->first);
-            pty_static_.erase(it->first);
-            pty_dynamic_.erase(it->first);
             service_seen_.erase(seen);
             it = service_map_.erase(it);
         } else {
@@ -260,7 +274,6 @@ void DABParser::drop_stale() {
         auto seen = subch_seen_.find(it->first);
         if (seen != subch_seen_.end() && fic_frame_ - seen->second > STALE_FRAMES) {
             subch_seen_.erase(seen);
-            subch_language_.erase(it->first);
             it = subchannels_.erase(it);
         } else {
             ++it;
@@ -322,6 +335,12 @@ void DABParser::process_fib(const uint8_t* fib) {
     }
 }
 
+// The FIGs of the multiplex configuration in which the C/N flag tells the current
+// configuration from the next one (EN 300 401, clause 6.1)
+static bool has_next_configuration(int ext) {
+    return (ext >= 1 && ext <= 4) || ext == 7 || ext == 8 || ext == 13 || ext == 14;
+}
+
 void DABParser::process_fig(const uint8_t* fig, int fig_len) {
     if (fig_len < 1) return;
 
@@ -335,16 +354,18 @@ void DABParser::process_fig(const uint8_t* fig, int fig_len) {
         pd = (fig[0] >> 5) & 0x01;
         oe = (fig[0] >> 6) & 0x01;
         charset = 0;
-        // C/N = 1 in the FIGs of the multiplex configuration: the next
-        // configuration, sent for six seconds before a reconfiguration. It
-        // becomes the current one (C/N = 0) at the change; until then it
-        // must not be mixed into what is on air.
-        if ((fig[0] & 0x80) && (ext == 1 || ext == 2 || ext == 3 || ext == 4 || ext == 8)) return;
+        // The next configuration is sent for six seconds before a
+        // reconfiguration. It becomes the current one (C/N = 0) at the change;
+        // until then it must not be mixed into what is on air.
+        if ((fig[0] & 0x80) && has_next_configuration(ext)) return;
     } else if (fig_type == 1) {
         // FIG 1: ext in bits 0-2, OE in bit 3, charset in bits 4-7
         ext = fig[0] & 0x07;
         pd = 0;
         charset = (fig[0] >> 4) & 0x0F;
+        // Up to V1.4.1 of the standard OE = 1 marks a label of another
+        // ensemble, or of an FM or AM service
+        if (fig[0] & 0x08) return;
     } else {
         ext = 0;
         pd = 0;
@@ -379,7 +400,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 } else {
                     if (pos + 2 > len) break;
                     if (!(data[pos] & 0x40)) {   // in the MSC, in stream mode
-                        subch_language_[data[pos] & 0x3F] = data[pos + 1];
+                        subch_language_[data[pos] & 0x3F] = {data[pos + 1], fic_frame_};
                     }
                     pos += 2;
                 }
@@ -404,7 +425,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
             if (len < 4) return;
             bool long_form = data[2] & 0x08;
             if (long_form && len < 6) return;
-            if (!long_form && utc_long_) return;   // the long form is the better one
             int64_t mjd = (data[0] & 0x7F) << 10 | data[1] << 2 | data[2] >> 6;
             int hours = (data[2] & 0x07) << 2 | data[3] >> 6;
             int minutes = data[3] & 0x3F;
@@ -412,14 +432,23 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
             int ms = long_form ? (data[4] & 0x03) << 8 | data[5] : 0;
             // 51544 is 2000-01-01; a seconds field of 60 is a leap second
             if (mjd < 51544 || hours > 23 || minutes > 59 || seconds > 60 || ms > 999) return;
-            utc_ms_ = ((mjd - 40587) * 86400 + hours * 3600 + minutes * 60 + seconds) * 1000 + ms;
+            const int64_t minute = (mjd - 40587) * 1440 + hours * 60 + minutes;
+            if (!long_form) {
+                // The short form, which older senders use, comes once a second
+                // as well, but the second is only known at the moment the minute
+                // changes
+                const bool next_minute = minute == utc_minute_ + 1;
+                utc_minute_ = minute;
+                if (!next_minute || utc_long_) return;   // the long form is the better one
+            }
+            utc_ms_ = (minute * 60 + seconds) * 1000 + ms;
             utc_frame_ = fic_frame_;
             utc_long_ = long_form;
             break;
         }
 
         case 17: {
-            // FIG 0/17 - Programme Type (of the services of this ensemble)
+            // FIG 0/17 - Programme Type
             if (pd || oe) return;
             int pos = 0;
             while (pos + 4 <= len) {
@@ -433,7 +462,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 uint8_t pty = data[pos] & 0x1F;
                 pos++;
                 if (with_coarse_code) pos++;
-                (dynamic ? pty_dynamic_ : pty_static_)[sid] = pty;
+                (dynamic ? pty_dynamic_ : pty_static_)[sid] = {pty, fic_frame_};
             }
             break;
         }
@@ -521,11 +550,19 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                 ServiceInfo info;
                 info.sid = sid;
                 info.primary_subch = -1;
-                info.secondary_subch = -1;
 
                 for (int i = 0; i < num_components && pos + 2 <= len; i++) {
                     int tmid = (data[pos] >> 6) & 0x03;
-                    if (tmid == 0) {
+                    // The CA flag: access control applies to the whole of the
+                    // component. "Every DAB receiver shall check" it, and one
+                    // without access control does not try to decode the
+                    // component (clause 6.3.1). A service with such audio is of
+                    // no use here.
+                    const bool scrambled = data[pos + 1] & 0x01;
+                    if (tmid == 0 && scrambled) {
+                        LOG_DEBUG(FIC, "FIG 0/2: SID=0x" << std::hex << sid << std::dec
+                                 << " has audio under access control");
+                    } else if (tmid == 0) {
                         int ascty = data[pos] & 0x3F;
                         int subchid = (data[pos + 1] >> 2) & 0x3F;
                         int primary = (data[pos + 1] >> 1) & 0x01;
@@ -545,11 +582,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                                      << " ASCTy=" << ascty << " (pending)");
                         }
 
-                        if (primary && info.primary_subch < 0) {
-                            info.primary_subch = subchid;
-                        } else if (info.secondary_subch < 0) {
-                            info.secondary_subch = subchid;
-                        }
+                        if (primary && info.primary_subch < 0) info.primary_subch = subchid;
                     } else if (tmid == 1) {
                         int dscty = data[pos] & 0x3F;
                         int subchid = (data[pos + 1] >> 2) & 0x3F;
@@ -569,7 +602,7 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                     pos += 2;
                 }
 
-                if (info.primary_subch >= 0) {
+                if (info.primary_subch >= 0 && (service_map_.size() < MAX_SERVICES || service_map_.count(sid))) {
                     service_map_[sid] = info;
                     service_seen_[sid] = fic_frame_;
                     LOG_DEBUG(FIC, "FIG 0/2: Found service SID=0x" << std::hex << sid
@@ -580,40 +613,10 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
             break;
         }
 
-        case 3: {
-            // FIG 0/3 - Service Component in Packet Mode
-            int pos = 0;
-            while (pos + 5 <= len) {
-                int scid = ((data[pos] & 0x0F) << 8) | data[pos + 1];
-                pos += 2;
-
-                int scca_flag = (data[pos] >> 4) & 0x01;
-                int dg_flag = (data[pos] >> 3) & 0x01;
-                pos++;
-
-                int dscty = data[pos] & 0x3F;
-                pos++;
-
-                int subchid = data[pos] & 0x3F;
-                pos++;
-
-                if (scca_flag && pos + 2 <= len) {
-                    pos += 2;
-                }
-
-                LOG_DEBUG(FIC, "FIG 0/3: SCId=" << scid
-                         << " -> SubChId=" << subchid
-                         << " DSCTy=" << dscty
-                         << " DG=" << dg_flag
-                         << " (packet mode data)");
-
-                packet_mode_map_[scid] = {subchid, 0, dscty, dg_flag != 0};
-            }
-            break;
-        }
-
         case 13: {
-            // FIG 0/13 - User Application Information
+            // FIG 0/13 - User Application Information. (Up to V1.4.1 of the
+            // standard OE = 1 marks the services of another ensemble.)
+            if (oe) return;
             int pos = 0;
             while (pos < len) {
                 uint32_t sid;
@@ -665,27 +668,24 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
                              << " (" << ua_name << ")"
                              << " len=" << ua_len);
 
-                    if (ua_type == 0x007 && ua_data && ua_len >= 2) {
-                        LOG_INFO(FIC, "  -> EPG/SPI data service detected!");
-                    }
                     // the programme guide (SPI, user application 7) in the
                     // X-PAD of the audio of a programme service (clause
                     // 6.3.6): CA flag, CAOrg flag, Rfu, X-PAD application
                     // type; DG flag (0: in MSC data groups), Rfu, DSCTy. Its
                     // data groups start with that type and go on with the
-                    // next (clause 7.4.3); the user defined types are 4 to 11
-                    // and 16 to 30.
+                    // next (clause 7.4.3). The user defined types are 4 to 11
+                    // and 16 to 30, and 12 and 13 are for any MOT application.
                     if (!pd && scids == 0 && ua_type == 0x007 && ua_data && ua_len >= 2 &&
                         !(ua_data[0] & 0x80) && !(ua_data[1] & 0x80)) {
                         uint8_t appty = ua_data[0] & 0x1F;
-                        if ((appty >= 4 && appty <= 10) || (appty >= 16 && appty <= 29)) spi_type = appty;
+                        if ((appty >= 4 && appty <= 10) || appty == 12 || (appty >= 16 && appty <= 29)) spi_type = appty;
                     }
 
                     pos += ua_len;
                 }
                 // (the FIG lists all the user applications of the component)
                 if (!pd && scids == 0) {
-                    if (spi_type) xpad_spi_[sid] = spi_type;
+                    if (spi_type) xpad_spi_[sid] = {spi_type, fic_frame_};
                     else xpad_spi_.erase(sid);
                 }
             }
@@ -694,15 +694,16 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
 
         case 18: {
             // FIG 0/18 - Announcement support (clause 8.1.6.1): SId, ASu
-            // flags, Rfa (5 bits), number of clusters (3 bits), the clusters
+            // flags, Rfa, number of clusters, the clusters. The number has 3 bits;
+            // it had 5 up to V1.4.1 of the standard, and the two are zero now.
             int pos = 0;
             while (pos + 5 <= len) {
                 uint32_t sid = (data[pos] << 8) | data[pos + 1];
                 uint16_t asu = static_cast<uint16_t>((data[pos + 2] << 8) | data[pos + 3]);
-                int n = data[pos + 4] & 0x07;
+                int n = data[pos + 4] & 0x1F;
                 pos += 5;
                 if (pos + n > len) break;
-                announcement_support_[sid] = {asu, std::vector<uint8_t>(data + pos, data + pos + n)};
+                announcement_support_[sid] = {{asu, {data + pos, data + pos + n}}, fic_frame_};
                 pos += n;
             }
             break;
@@ -734,52 +735,6 @@ void DABParser::process_fig_0(const uint8_t* data, int len, int ext, int pd, int
             }
             break;
         }
-
-        case 8: {
-            // FIG 0/8 - Service Component Global Definition
-            int pos = 0;
-            while (pos < len) {
-                uint32_t sid;
-                if (pd) {
-                    if (pos + 4 > len) break;
-                    sid = ((uint32_t)data[pos] << 24) | ((uint32_t)data[pos + 1] << 16) |
-                          ((uint32_t)data[pos + 2] << 8) | data[pos + 3];
-                    pos += 4;
-                } else {
-                    if (pos + 2 > len) break;
-                    sid = (data[pos] << 8) | data[pos + 1];
-                    pos += 2;
-                }
-
-                if (pos >= len) break;
-                int ext_flag = (data[pos] >> 7) & 0x01;
-                int scids = data[pos] & 0x0F;
-                pos++;
-
-                if (pos >= len) break;
-                int ls_flag = (data[pos] >> 7) & 0x01;
-
-                if (ls_flag == 0) {
-                    int subchid = data[pos] & 0x3F;
-                    LOG_DEBUG(FIC, "FIG 0/8: SID=0x" << std::hex << sid << std::dec
-                             << " SCIdS=" << scids
-                             << " -> SubChId=" << subchid << " (MSC)");
-                    pos++;
-                } else {
-                    if (pos + 1 >= len) break;
-                    int scid = ((data[pos] & 0x0F) << 8) | data[pos + 1];
-                    LOG_DEBUG(FIC, "FIG 0/8: SID=0x" << std::hex << sid << std::dec
-                             << " SCIdS=" << scids
-                             << " -> SCId=" << scid << " (long form)");
-                    pos += 2;
-                }
-
-                if (ext_flag && pos < len) {
-                    pos++;
-                }
-            }
-            break;
-        }
     }
 }
 
@@ -791,15 +746,7 @@ void DABParser::process_fig_1(const uint8_t* data, int len, int ext, int charset
             // FIG 1/0 - Ensemble label
             if (len < 18) return;
             ensemble_id_ = (data[0] << 8) | data[1];
-
-            char label[17] = {0};
-            std::copy(data + 2, data + 18, label);
-
-            int end = 15;
-            while (end >= 0 && (label[end] == ' ' || label[end] == 0)) {
-                label[end--] = 0;
-            }
-            ensemble_label_ = dab_label_to_utf8(label, 16, charset);
+            ensemble_label_ = dab_label_to_utf8(data + 2, charset);
 
             auto now = std::chrono::steady_clock::now();
             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count();
@@ -815,15 +762,7 @@ void DABParser::process_fig_1(const uint8_t* data, int len, int ext, int charset
             // FIG 1/1 - Programme service label
             if (len < 20) return;
             uint32_t sid = (data[0] << 8) | data[1];
-
-            char label[17] = {0};
-            std::copy(data + 2, data + 18, label);
-
-            int end = 15;
-            while (end >= 0 && (label[end] == ' ' || label[end] == 0)) {
-                label[end--] = 0;
-            }
-            service_labels_[sid] = dab_label_to_utf8(label, 16, charset);
+            service_labels_[sid] = dab_label_to_utf8(data + 2, charset);
 
             auto now = std::chrono::steady_clock::now();
             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count();
@@ -931,8 +870,7 @@ void DABParser::process_no_fic(const uint8_t* frame, size_t len, const ETI_FC& f
             int rate = mp2_frame_start(data, bitrate);
             if (rate == 48) s.mp2_48++;
             if (rate == 24) s.mp2_24[fc.fct % 2]++;
-            bool zero = std::all_of(data, data + 11, [](uint8_t b) { return b == 0; });
-            if (!zero && firecode_check(data)) s.fire[fc.fct % 5]++;
+            if (firecode_check(data)) s.fire[fc.fct % 5]++;
         }
         if (s.frames < NO_FIC_WINDOW) continue;
 
@@ -1066,17 +1004,17 @@ void DABParser::build_ensemble() {
         svc.protection_level = sc.protlvl;
         svc.eep_protection = (sc.eepprot == 1);
         auto lang = subch_language_.find(sc.subchid);
-        if (lang != subch_language_.end()) svc.language = lang->second;
+        if (lang != subch_language_.end()) svc.language = lang->second.value;
         // what the service is (static) before what is on right now (dynamic)
-        if (auto st = pty_static_.find(sid); st != pty_static_.end()) svc.pty = st->second;
+        if (auto st = pty_static_.find(sid); st != pty_static_.end()) svc.pty = st->second.value;
         if (svc.pty == 0) {
-            if (auto dy = pty_dynamic_.find(sid); dy != pty_dynamic_.end()) svc.pty = dy->second;
+            if (auto dy = pty_dynamic_.find(sid); dy != pty_dynamic_.end()) svc.pty = dy->second.value;
         }
         if (auto as = announcement_support_.find(sid); as != announcement_support_.end()) {
-            svc.announcement_support = as->second.first;
-            svc.announcement_clusters = as->second.second;
+            svc.announcement_support = as->second.value.types;
+            svc.announcement_clusters = as->second.value.clusters;
         }
-        if (auto x = xpad_spi_.find(sid); x != xpad_spi_.end()) svc.xpad_spi_type = x->second;
+        if (auto x = xpad_spi_.find(sid); x != xpad_spi_.end()) svc.xpad_spi_type = x->second.value;
 
         e.services.push_back(svc);
     }

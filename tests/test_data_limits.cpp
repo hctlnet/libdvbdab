@@ -1,22 +1,16 @@
-// Tests for the limits of what the packet mode and MOT decoder collects:
-// bytes that are no packets (the audio of a subchannel looks like that to
-// it) must not make it take memory without end. No capture needed.
+// Tests for the limits of the readers of data services: neither bytes that are not
+// packets, such as the audio of a subchannel, nor files that are not what they claim
+// to be may make them use memory or time without end. No capture needed.
 
+#include "../src/parsers/packet_decoder.hpp"
+#include "../src/parsers/ehb_parser.hpp"
+#include "support/mot_streams.hpp"
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <map>
-#include <set>
-#include <string>
-#include <vector>
-#define private public
-#include "../src/parsers/packet_decoder.hpp"
-#undef private
-#include "../src/parsers/ehb_parser.hpp"
-#include "../src/utils/crc_utils.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <vector>
 
 using namespace dvbdab;
 
@@ -27,12 +21,19 @@ static void check(bool ok, const char* what) {
     if (!ok) failures++;
 }
 
-static size_t g_largest = 0;
+static size_t g_largest = 0, g_total = 0;
 void* operator new(std::size_t n) {
     if (n > g_largest) g_largest = n;
+    g_total += n;
     void* p = std::malloc(n ? n : 1);
     if (!p) throw std::bad_alloc();
     return p;
+}
+// (std::stable_sort asks for its buffer like this)
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    if (n > g_largest) g_largest = n;
+    g_total += n;
+    return std::malloc(n ? n : 1);
 }
 // (GCC sees the free() of what its own operator new gave and warns: this pair is the match)
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
@@ -42,6 +43,7 @@ void* operator new(std::size_t n) {
 #endif
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
 #ifdef DVBDAB_TEST_DIAGNOSTIC_POP
 #pragma GCC diagnostic pop
 #endif
@@ -54,69 +56,10 @@ static uint64_t rnd() {
     return seed;
 }
 
-// a packet of 24 bytes for address addr with udl bytes of data, its CRC right
-static std::vector<uint8_t> packet(uint16_t addr, int ci, bool first, bool last, const uint8_t* d, size_t udl) {
-    std::vector<uint8_t> p(24, 0);
-    p[0] = static_cast<uint8_t>(ci << 4 | (first ? 8 : 0) | (last ? 4 : 0) | (addr >> 8));
-    p[1] = addr & 0xFF;
-    p[2] = static_cast<uint8_t>(udl);
-    for (size_t i = 0; i < udl; i++) p[3 + i] = d[i];
-    uint16_t c = crc16_ccitt_xor(p.data(), 22);
-    p[22] = c >> 8;
-    p[23] = c & 0xFF;
-    return p;
-}
-
-// a MOT data group (with CRC, segment field, and a transport id in its user
-// access field): type 3 header, 4 body, 6 directory; one segment of an object
-static std::vector<uint8_t> data_group(int type, int segment, bool last, uint16_t tid, const std::vector<uint8_t>& data) {
-    std::vector<uint8_t> dg = {static_cast<uint8_t>(0x70 | type), 0x00,
-                               static_cast<uint8_t>((last ? 0x80 : 0) | (segment >> 8)), static_cast<uint8_t>(segment),
-                               0x12, static_cast<uint8_t>(tid >> 8), static_cast<uint8_t>(tid),
-                               static_cast<uint8_t>(data.size() >> 8), static_cast<uint8_t>(data.size())};
-    dg.insert(dg.end(), data.begin(), data.end());
-    uint16_t c = crc16_ccitt_xor(dg.data(), dg.size());
-    dg.push_back(c >> 8);
-    dg.push_back(c & 0xFF);
-    return dg;
-}
-
-// a data group as the packets of address addr
-static void feed_group(PacketDecoder& dec, uint16_t addr, const std::vector<uint8_t>& dg, int& ci) {
-    for (size_t at = 0; at < dg.size(); at += 19) {
-        size_t n = dg.size() - at < 19 ? dg.size() - at : 19;
-        auto p = packet(addr, ci++ & 3, at == 0, at + n == dg.size(), dg.data() + at, n);
-        dec.feedSubchannelData(p.data(), p.size());
-    }
-}
-
-// a MOT header: the core (body size, header size, content type and subtype) and the ContentName
-static std::vector<uint8_t> mot_header(uint32_t body_size, const std::string& name) {
-    size_t header_size = 7 + 2 + 1 + name.size();
-    uint64_t core = (static_cast<uint64_t>(body_size) << 28) | (static_cast<uint64_t>(header_size) << 15) | (7u << 9) | 1;
-    std::vector<uint8_t> h;
-    for (int i = 6; i >= 0; i--) h.push_back(static_cast<uint8_t>(core >> (8 * i)));
-    h.push_back(0xC0 | 12);
-    h.push_back(static_cast<uint8_t>(1 + name.size()));
-    h.push_back(0x40);  // ISO 8859-1
-    h.insert(h.end(), name.begin(), name.end());
-    return h;
-}
-
-static size_t collected(const PacketDecoder& dec) {
-    size_t n = dec.stream_buffer_.size();
-    for (const auto& [a, b] : dec.dg_buffers_) n += b.data.size();
-    for (const auto& [t, o] : dec.mot_objects_) n += o.bytes;
-    for (const auto& [t, d] : dec.directory_accumulators_) n += d.bytes;
-    return n;
-}
-
 int main() {
     {
         // 6 hours of a 96 kbit/s subchannel of random bytes
         PacketDecoder dec;
-        size_t objects = 0;
-        dec.setMotCallback([&](uint16_t, const MOTHeaderInfo&, const uint8_t*, size_t) { objects++; });
         std::vector<uint8_t> buf(288);
         g_largest = 0;
         for (size_t f = 0; f < 6 * 3600 * 1000 / 24; f++) {
@@ -126,61 +69,57 @@ int main() {
             }
             dec.feedSubchannelData(buf.data(), buf.size());
         }
-        std::printf("-- random bytes: %zu packets by chance, largest request %zu bytes, %zu bytes collected\n",
-                    dec.packet_count_, g_largest, collected(dec));
-        check(g_largest < 1024 * 1024, "random bytes never make the decoder ask for a megabyte at once");
-        check(collected(dec) < 16u * 1024 * 1024 && dec.mot_objects_.size() <= PacketDecoder::MAX_MOT_OBJECTS,
-              "and what it keeps of them stays small");
+        std::printf("-- random bytes: %zu packets by chance, largest request %zu bytes\n", dec.getPacketCount(), g_largest);
+        check(dec.getPacketCount() > 0 && g_largest < 64 * 1024, "random bytes make the decoder take next to no memory");
     }
     {
         // a data group that never ends: first packet, then continuations for ever
         PacketDecoder dec;
-        uint8_t d[19];
-        for (auto& b : d) b = 0x33;
-        auto first = packet(5, 0, true, false, d, 19);
-        dec.feedSubchannelData(first.data(), first.size());
-        for (int i = 1; i < 20000; i++) {
-            auto p = packet(5, i & 3, false, false, d, 19);
+        const auto d = std::vector<uint8_t>(19, 0x33);
+        g_largest = 0;
+        for (int i = 0; i < 20000; i++) {
+            const auto p = test::packet(5, i, i == 0, false, d);
             dec.feedSubchannelData(p.data(), p.size());
         }
-        check(collected(dec) <= PacketDecoder::MAX_DATA_GROUP + 4096, "a data group without an end is not collected for ever");
+        check(dec.getPacketCount() == 20000 && g_largest <= 32 * 1024, "a data group without an end is not collected for ever");
     }
     {
-        // directory mode: the files of a carousel have their names in its directory
-        PacketDecoder dec;
-        std::vector<std::string> names;
-        std::vector<size_t> sizes;
-        dec.setMotCallback([&](uint16_t, const MOTHeaderInfo& h, const uint8_t*, size_t n) {
-            names.push_back(h.content_name);
-            sizes.push_back(n);
-        });
-        int ci = 0;
-        // the body of one file comes before the directory, in two segments
-        feed_group(dec, 7, data_group(4, 0, false, 0x0201, std::vector<uint8_t>(30, 0x41)), ci);
-        feed_group(dec, 7, data_group(4, 1, true, 0x0201, std::vector<uint8_t>(12, 0x42)), ci);
-        check(names.empty(), "a body without its directory entry is not put out");
-        // the directory: two objects, with a directory extension of 3 bytes before them
-        std::vector<uint8_t> a = mot_header(42, "first.EHB"), b = mot_header(20, "second.EHB");
-        std::vector<uint8_t> dir(13, 0);
-        dir[5] = 2;                      // NumberOfObjects
-        dir[12] = 3;                     // DirectoryExtensionLength
-        dir.insert(dir.end(), {0x40, 0x01, 0x02});
-        dir.insert(dir.end(), {0x02, 0x01});
-        dir.insert(dir.end(), a.begin(), a.end());
-        dir.insert(dir.end(), {0x02, 0x02});
-        dir.insert(dir.end(), b.begin(), b.end());
-        size_t total = dir.size();
-        dir[1] = static_cast<uint8_t>(total >> 16);
-        dir[2] = static_cast<uint8_t>(total >> 8);
-        dir[3] = static_cast<uint8_t>(total);
-        size_t half = dir.size() / 2;
-        feed_group(dec, 7, data_group(6, 0, false, 0x0100, std::vector<uint8_t>(dir.begin(), dir.begin() + half)), ci);
-        feed_group(dec, 7, data_group(6, 1, true, 0x0100, std::vector<uint8_t>(dir.begin() + half, dir.end())), ci);
-        check(names.size() == 1 && names[0] == "first.EHB" && sizes[0] == 42,
-              "the directory names the file whose body was waiting");
-        feed_group(dec, 7, data_group(4, 0, true, 0x0202, std::vector<uint8_t>(20, 0x43)), ci);
-        check(names.size() == 2 && names[1] == "second.EHB" && sizes[1] == 20, "and the one that comes after it");
-        check(dec.getDirectoryEntries().size() == 2, "the directory has its two entries, not what only looks like one");
+        // A header that is far longer than its own size field can say, and then a body in
+        // tiny segments: every segment that made the decoder read the header again would
+        // make it copy the header, too
+        const std::vector<uint8_t> part(1000, 0x00);
+        std::vector<uint8_t> core(1000, 0x00);
+        core[2] = 0x10;   // a body of 256 bytes, a header of 7
+        core[5] = 0x80;
+        core[4] = 0x03;
+        MotDecoder mot(8 * 1024 * 1024);
+        size_t files = 0;
+        mot.setCallback([&](uint16_t, const MOTHeaderInfo&, const uint8_t*, size_t len) { files += len == 256; });
+        for (uint16_t i = 0; i < 400; i++) mot.addSegment(1, MotDecoder::Part::HEADER, 7, i, i == 399, (i ? part : core).data(), part.size());
+        g_total = 0;
+        for (int round = 0; round < 10; round++) {
+            for (uint16_t i = 0; i < 255; i++) mot.addSegment(1, MotDecoder::Part::BODY, 7, i, false, part.data(), 1);
+            mot.addSegment(1, MotDecoder::Part::HEADER, 7, 399, true, part.data(), part.size());
+        }
+        std::printf("-- a long header: %zu bytes requested for 2550 segments of the body\n", g_total);
+        check(files == 0 && g_total < 1024 * 1024, "a header is not read again with each segment of the body");
+        mot.addSegment(1, MotDecoder::Part::BODY, 7, 255, true, part.data(), 1);
+        check(files == 1 && mot.objects() == 0, "and the file still comes out when its last segment is there");
+    }
+    {
+        // Thousands of files that never end, and a new directory again and again, which lists
+        // only one file. If it went through all the others, it would sort them in anew.
+        const std::vector<uint8_t> one(1, 0x00);
+        MotDecoder mot(8 * 1024 * 1024);
+        for (int i = 0; i < 65000; i++) mot.addSegment(1, MotDecoder::Part::BODY, static_cast<uint16_t>(i), 0, false, one.data(), one.size());
+        const size_t files = mot.objects();
+        g_total = 0;
+        for (uint16_t i = 0; i < 200; i++) {
+            const auto d = test::motDirectory({{static_cast<uint16_t>(65001 + i % 2), 2, 3, "x", one, {}}});
+            mot.addSegment(1, MotDecoder::Part::DIRECTORY, i, 0, true, d.data(), d.size());
+        }
+        std::printf("-- %zu files being collected: %zu bytes requested for 200 directories\n", files, g_total);
+        check(files > 10000 && mot.objects() == files && g_total < 1024 * 1024, "a new directory does not go through the files it does not list");
     }
     {
         EhbParser ehb;

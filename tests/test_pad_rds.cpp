@@ -64,13 +64,218 @@ static void feed(PadDecoder& pad, const Bytes& dg) {
     pad.process(room.data(), room.size(), fpad);
 }
 
-static void feed_label(PadDecoder& pad, int toggle, const std::string& text, size_t per_segment = 16) {
+static void feed_label(PadDecoder& pad, int toggle, const std::string& text, size_t per_segment = 16,
+                       uint8_t charset = DAB_CHARSET_EBU_LATIN) {
     int n = static_cast<int>((text.size() + per_segment - 1) / per_segment);
     for (int i = 0; i < n; i++)
-        feed(pad, segment(toggle, i, i == n - 1, DAB_CHARSET_EBU_LATIN, text.substr(i * per_segment, per_segment)));
+        feed(pad, segment(toggle, i, i == n - 1, charset, text.substr(i * per_segment, per_segment)));
+}
+
+// An MSC data group of this many bytes with its CRC, and the X-PAD data group that says
+// its length
+static Bytes data_group(size_t len, uint8_t seed) {
+    Bytes dg = {0x43, 0x00};
+    while (dg.size() + 2 < len) dg.push_back(static_cast<uint8_t>(seed + dg.size() * 5));
+    const uint16_t c = crc16_ccitt_xor(dg.data(), dg.size());
+    dg.push_back(static_cast<uint8_t>(c >> 8));
+    dg.push_back(static_cast<uint8_t>(c));
+    return dg;
+}
+
+static Bytes length_indicator(const Bytes& dg) {
+    Bytes l = {static_cast<uint8_t>(dg.size() >> 8), static_cast<uint8_t>(dg.size())};
+    const uint16_t c = crc16_ccitt_xor(l.data(), l.size());
+    l.push_back(static_cast<uint8_t>(c >> 8));
+    l.push_back(static_cast<uint8_t>(c));
+    return l;
+}
+
+// One frame with this X-PAD field, in its logical order: a short one (indicator 1) or one
+// of variable size (2), with contents indicators or without. The frame may have more room.
+static void feed_field(PadDecoder& pad, int indicator, bool with_ci, const Bytes& field, size_t more_room = 0) {
+    Bytes room(more_room, 0xEE);
+    room.insert(room.end(), field.rbegin(), field.rend());
+    const uint8_t fpad[2] = {static_cast<uint8_t>(indicator << 4), static_cast<uint8_t>(with_ci ? 0x02 : 0x00)};
+    pad.process(room.data(), room.size(), fpad);
+}
+
+// The next n bytes of a data group, padded with zeros behind its end
+static Bytes take(const Bytes& dg, size_t& at, size_t n) {
+    Bytes out;
+    while (out.size() < n) out.push_back(at < dg.size() ? dg[at++] : 0);
+    return out;
+}
+
+static Bytes operator+(Bytes a, const Bytes& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// How data groups go over several X-PAD fields (EN 300 401, clause 7.4.2)
+static void test_fields() {
+    // (application type, code of the length) of a contents indicator
+    const auto ci = [](int type, int length) { return static_cast<uint8_t>(length << 5 | type); };
+    const Bytes slide = data_group(400, 0x20);
+    PadDecoder pad;
+    std::vector<Bytes> got;
+    pad.setMotDataGroupCallback([&](const uint8_t* d, size_t n) { got.emplace_back(d, d + n); });
+
+    for (int more_room : {0, 25}) {
+        got.clear();
+        size_t at = 0;
+        const Bytes first = Bytes{ci(1, 0), ci(12, 7), 0} + length_indicator(slide) + take(slide, at, 48);
+        feed_field(pad, 2, true, first, static_cast<size_t>(more_room));
+        while (at < slide.size()) feed_field(pad, 2, false, take(slide, at, first.size()), static_cast<size_t>(more_room));
+        check(got.size() == 1 && got[0] == slide,
+              more_room ? "the same in a frame with more room than the field (MPEG audio)"
+                        : "a data group in fields without contents indicators: each as long as the first one, all of it data");
+    }
+    {
+        got.clear();
+        size_t at = 0;
+        feed_field(pad, 2, true, Bytes{ci(1, 0), ci(12, 5), 0} + length_indicator(slide) + take(slide, at, 24));
+        feed_field(pad, 2, false, take(slide, at, 31));
+        feed_field(pad, 2, true, Bytes{ci(13, 7), 0} + take(slide, at, 48));   // another length: with a list
+        while (at < slide.size()) feed_field(pad, 2, false, take(slide, at, 50));
+        check(got.size() == 1 && got[0] == slide, "and on in longer fields after a new list");
+    }
+    {
+        got.clear();
+        size_t at = 0;
+        feed_field(pad, 2, true, Bytes{ci(1, 0), ci(12, 7), 0} + length_indicator(slide) + take(slide, at, 48));
+        feed_field(pad, 2, true, Bytes(50, 0));   // an end marker alone
+        while (at < slide.size()) feed_field(pad, 2, true, Bytes{ci(13, 7), 0} + take(slide, at, 48));
+        check(got.size() == 1 && got[0] == slide, "a field that says it has no data does not end a data group");
+        at = 0;
+        got.clear();
+        feed_field(pad, 2, true, Bytes{ci(1, 0), ci(12, 7), 0} + length_indicator(slide) + take(slide, at, 48));
+        feed_field(pad, 2, true, Bytes{ci(13, 7), ci(3, 7), 0} + take(slide, at, 48));   // 99 bytes announced, 51 there
+        while (at < slide.size()) feed_field(pad, 2, true, Bytes{ci(13, 7), 0} + take(slide, at, 48));
+        check(got.empty(), "but one that is shorter than it says does");
+    }
+    {
+        // short X-PAD: 4 bytes a frame, the length indicator in two of them (clause 7.4.5.1.3)
+        got.clear();
+        std::string label;
+        pad.setDLSCallback([&](const std::string& t) { label = t; });
+        const Bytes dg = data_group(40, 0x44), length = length_indicator(dg), text = segment(0, 0, true, 0, "On air");
+        const auto short_field = [&](uint8_t type, const Bytes& from, size_t& at) {
+            feed_field(pad, 1, type != 0, type ? Bytes{type} + take(from, at, 3) : take(from, at, 4));
+        };
+        size_t l = 0, at = 0, t = 0;
+        short_field(1, length, l);
+        short_field(0, length, l);
+        short_field(12, dg, at);
+        short_field(0, dg, at);
+        short_field(2, text, t);   // a label in between
+        while (t < text.size()) short_field(0, text, t);
+        short_field(13, dg, at);
+        while (at < dg.size()) short_field(0, dg, at);
+        check(got.size() == 1 && got[0] == dg && label == "On air",
+              "short X-PAD: a data group whose length comes in two frames, with a label in between");
+        got.clear();
+        l = at = 0;
+        short_field(1, length, l);
+        pad.discontinuity();
+        short_field(0, length, l);
+        short_field(12, dg, at);
+        while (at < dg.size()) short_field(0, dg, at);
+        check(got.empty(), "short X-PAD: half a length indicator says nothing");
+    }
+}
+
+// Characters that are none, and labels that are not what they say
+static void test_label_characters() {
+    std::string label;
+    std::vector<DLPlusTag> tags;
+    const auto fresh = [&](PadDecoder& pad) {
+        label.clear();
+        tags.clear();
+        pad.setDLSCallback([&](const std::string& t) { label = t; });
+        pad.setDLPlusCallback([&](const std::string&, const std::vector<DLPlusTag>& t) { tags = t; });
+    };
+    const auto command = [](const Bytes& body) {
+        Bytes dg = {0x12, static_cast<uint8_t>(body.size() - 1)};
+        dg.insert(dg.end(), body.begin(), body.end());
+        const uint16_t c = crc16_ccitt_xor(dg.data(), dg.size());
+        dg.push_back(static_cast<uint8_t>(c >> 8));
+        dg.push_back(static_cast<uint8_t>(c));
+        return dg;
+    };
+    // A headline, a line break and two word breaks. As sent: the title from 6 (with both word
+    // breaks in it, 11 characters), the artist from 18 (5).
+    const std::string sent = "Jetzt\x0B" "Nacht\x1F" "zu\x1F" "g\x0A" "-Adele";
+    for (const int charset : {0, 6, 15}) {
+        PadDecoder pad;
+        fresh(pad);
+        std::string bytes = sent;
+        if (charset == 6) {
+            bytes.clear();
+            for (char c : sent) bytes += std::string(1, '\0') + c;
+        }
+        feed_label(pad, 0, bytes, 16, static_cast<uint8_t>(charset));
+        feed(pad, command({0x05, 1, 6, 9, 4, 18, 4}));
+        const std::string set = charset == 0 ? "EBU Latin" : charset == 6 ? "UCS-2" : "UTF-8";
+        check(label == "Jetzt Nachtzug -Adele", (set + ": breaks are shown as a space, word breaks not at all").c_str());
+        check(tags.size() == 2 && tags[0].extract(label) == "Nachtzug" && tags[1].extract(label) == "Adele" &&
+                  pad.getDLPlusTags().size() == 2 && pad.getDLPlusTags()[1].start_marker == 16,
+              (set + ": and the tags, which count them, are where they belong").c_str());
+    }
+    {
+        PadDecoder pad;
+        fresh(pad);
+        feed_label(pad, 0, "A\x1F" "B");
+        feed(pad, command({0x0D, 0, 0, 0, 4, 1, 0}));
+        check(tags.size() == 1 && tags[0].content_type == DLPlusContentType::DUMMY && tags[0].item_toggle &&
+                  tags[0].item_running && tags[0].extract(label) == "A",
+              "a tag of nothing but a word break marks nothing, its item bits stay");
+    }
+    const auto utf8 = [&](const std::string& bytes) {
+        PadDecoder pad;
+        fresh(pad);
+        feed_label(pad, 0, bytes, 16, DAB_CHARSET_UTF8);
+        return label;
+    };
+    check(utf8(std::string(127, 'a') + "\xC3") == std::string(127, 'a') &&
+              utf8(std::string(60, 'b') + "\xE2\x82") == std::string(60, 'b') && utf8("c\xF0\x9F\x8E") == "c",
+          "UTF-8: a label cut within its last character has all the others");
+    check(utf8("K\xF6ln: 12 Grad") == "K\xEF\xBF\xBDln: 12 Grad", "UTF-8: a byte that is no character does not cost the label");
+    check(utf8("\xF0\x9F\x8E\xB5 \xC3\x84rzte") == "\xF0\x9F\x8E\xB5 \xC3\x84rzte", "UTF-8: characters of two and four bytes");
+    const std::string no = "\xEF\xBF\xBD";
+    check(utf8("a\xC0\x80z") == "a" + no + no + "z" && utf8("a\xED\xA0\x80z") == "a" + no + no + no + "z" &&
+              utf8("a\xF4\x90\x80\x80z") == "a" + no + no + no + no + "z" && utf8("a\xE2\x82z") == "a" + no + "z" &&
+              utf8("a\xFF" "b\x80z") == "a" + no + "b" + no + "z",
+          "UTF-8: what only looks like a character is none");
+    check(utf8("a\x09" "b\xC2\x85" "c\x7F" "d") == "a b c d", "other control characters are a space as well");
+
+    {
+        // The labels A and C with the same toggle bit; B in between, with the other one, was lost
+        PadDecoder pad;
+        fresh(pad);
+        std::vector<std::string> labels;
+        pad.setDLSCallback([&](const std::string& t) { labels.push_back(t); });
+        feed_label(pad, 0, "Queen - Bohemian Rhapsody");
+        feed(pad, command({0x05, 4, 0, 4, 1, 8, 16}));
+        check(tags.size() == 2 && tags[1].extract(labels.back()) == "Bohemian Rhapsody", "a label with tags");
+        tags.clear();
+        feed_label(pad, 0, "Traffic: A3 near Cologne blocked");
+        check(labels.size() == 2 && labels[1] == "Traffic: A3 near Cologne blocked",
+              "a new label with the toggle bit of the old one is not mixed with it");
+        check(tags.empty() && pad.getDLPlusTags().empty(), "and does not get its tags");
+        feed(pad, command({0x05, 4, 0, 4, 1, 8, 16}));
+        check(tags.size() == 2, "it has its own, even when they are the same");
+        // the same first segment, then the end: shorter, and with another text
+        feed(pad, segment(0, 0, true, 0, "Traffic: A3 near"));
+        check(labels.size() == 3 && labels[2] == "Traffic: A3 near", "a label that is the beginning of the old one");
+        feed_label(pad, 0, "Traffic: A3 near Bonn");
+        feed_label(pad, 0, "Traffic: A3 near Bonn");
+        check(labels.back() == "Traffic: A3 near Bonn" && labels.size() == 4, "one that begins as the old one did");
+    }
 }
 
 int main() {
+    test_fields();
+    test_label_characters();
     {
         PadDecoder pad;
         std::vector<std::string> labels;
@@ -149,8 +354,8 @@ int main() {
         const uint8_t odd[] = {0x00};
         dabLabelToUtf8(odd, 1, DAB_CHARSET_UCS2_BE, out);
         const uint8_t cut[] = {'a', 0xE2, 0x82};
-        dabLabelToUtf8(cut, 3, DAB_CHARSET_UTF8, out);
-        check(true, "half a UCS-2 character and a cut UTF-8 sequence are survived");
+        check(out.empty() && dabLabelToUtf8(cut, 3, DAB_CHARSET_UTF8, out) && out == "a",
+              "half a UCS-2 character and a cut UTF-8 sequence are left out");
     }
     {
         check(utf8ToRds("\xC3\xA4") == "\x91", "RDS: a with diaeresis");
@@ -313,15 +518,38 @@ int main() {
         };
         check(at(label, mark) < ts.size() && at(command, at(label, mark)) < ts.size(),
               "the label and its DL Plus tags are in the TS as UECP has them for DAB");
+        // the A/B flag is changed for a new text only: not by the same text sent again 3 s later. The
+        // configuration byte (bit 0) before the text, in every RadioText message (MEC 0x0A, DSN, PSN, length)
+        auto toggles = [&](size_t from) {
+            const Bytes head = {0x0A, 0x00, 0x00, 0x0F}, text = {'A', 'r', 't', 'i', 's', 't', ' ', '-'};
+            std::string out;
+            for (size_t p = from; (p = at(head, p)) < ts.size(); p++)
+                if (at(text, p) == p + 5) out += static_cast<char>('0' + (ts[p + 4] & 1));
+            return out;
+        };
+        run(90000 + 1000 * 2160);
+        run(90000 + 1200 * 2160);
+        const std::string flags = toggles(0);
+        check(flags.size() >= 3 && flags[0] == '1' && flags.find('1', 1) == std::string::npos,
+              "the A/B flag is changed when a text goes out first, not when it is sent again");
+        // the tags are withdrawn, the text stays: a group without tags says so, and a DL Plus command
+        mark = ts.size();
+        mux.setRadioTextPlus(0x1000, "Artist - Title", {{0, 0, 0}}, false, false);
+        run(90000 + 1400 * 2160);
+        const Bytes empty_group = {0x46, 0x08, 0x4B, 0xD7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        const Bytes empty_command = {0x48, 0x05, 0x02, 0x00, 0x00, 0x00, 0x00};
+        check(count(mark) >= 1 && at(empty_group, mark) < ts.size() && at(empty_command, mark) < ts.size() &&
+                  at(command, mark) == ts.size(),
+              "tags withdrawn while the text stays: an RT+ group and a DL Plus command without tags");
         mark = ts.size();
         mux.setRadioText(0x1000, "Something else");
-        run(90000 + 400 * 2160);
+        run(90000 + 1600 * 2160);
         check(count(mark) == 0, "with a new RadioText the old tags are gone");
         const Bytes other = {0xAA, 0x0F, 0x00, 'S', 'o', 'm', 'e', 't', 'h', 'i', 'n', 'g', ' ', 'e', 'l', 's', 'e'};
         check(at(other, mark) < ts.size() && at(command, mark) == ts.size(), "and so is the DL Plus command");
         mark = ts.size();
         mux.setRadioText(0x1000, "");
-        run(90000 + 600 * 2160);
+        run(90000 + 1800 * 2160);
         const Bytes removed = {0x00, 0x00, 0x00, 0x03, 0x48, 0x01, 0x01};
         check(at(removed, mark) < ts.size(), "no label: the command that removes it");
 
@@ -428,7 +656,8 @@ int main() {
         check(uecpLabelFrame("").empty() && w.size() == 4 + 5 + 250 + 2 && w[5] == 253 && w[w.size() - 3] == 0xA4,
               "a label of more than 250 bytes is cut between two characters; none without a text");
 
-        // in the TS: the parts take turns, each with the other A/B flag; the whole label goes with them
+        // in the TS: the parts take turns, and each changes the A/B flag when it comes on, not when it is
+        // sent again; the whole label goes with them
         TsMuxer mux;
         std::vector<uint8_t> rds;   // the PES payloads of the RDS PID
         mux.setOutput([&](const uint8_t* d, size_t n) {
@@ -449,21 +678,29 @@ int main() {
         mux.setRadioText(0x1000, text);
         mux.setRadioTextPlus(0x1000, text, tags, false, true);
         for (int i = 0; i < 1000; i++) mux.tick(90000 + i * 2160);   // 24 s
-        // the RadioText frames in order: which part, which A/B flag
+        // the RadioText frames in order: which part came on, whether its first one changes the A/B
+        // flag, and whether one that repeats it does
         std::vector<std::pair<int, int>> seen;
+        bool repeated = false, changed_again = false;
         for (size_t i = 0; i + 5 < rds.size(); i++) {
             if (rds[i] != 0xFE || rds[i + 5] != 0x0A) continue;
             size_t len = rds[i + 8];
             if (len < 1 || i + 9 + len > rds.size()) continue;
             std::string rt(rds.begin() + static_cast<std::ptrdiff_t>(i) + 10, rds.begin() + static_cast<std::ptrdiff_t>(i + 9 + len));
             int part = rt == parts[0].text ? 0 : rt == parts[1].text ? 1 : -1;
-            if (seen.empty() || seen.back().first != part) seen.push_back({part, rds[i + 9] & 1});
+            if (seen.empty() || seen.back().first != part) {
+                seen.push_back({part, rds[i + 9] & 1});
+            } else {
+                repeated = true;
+                if (rds[i + 9] & 1) changed_again = true;
+            }
         }
         bool turns = seen.size() >= 4;
         for (size_t i = 0; turns && i < seen.size(); i++) {
-            turns = seen[i].first == static_cast<int>(i % 2) && (i == 0 || seen[i].second != seen[i - 1].second);
+            turns = seen[i].first == static_cast<int>(i % 2) && seen[i].second == 1;
         }
         check(turns, "in the TS the parts of a long label take turns, each a new RadioText (A/B flag)");
+        check(repeated && !changed_again, "and a part that is sent again while it is on is the same RadioText");
         size_t labels = 0;
         for (auto it = rds.begin(); (it = std::search(it, rds.end(), text.begin(), text.end())) != rds.end(); ++it) labels++;
         check(labels >= 6, "and the whole label goes with every one of them");
@@ -573,23 +810,29 @@ int main() {
             return l;
         };
         static const size_t sizes[8] = {4, 6, 8, 12, 16, 24, 32, 48};
-        // one frame of variable X-PAD: subfields (application type, bytes), with
-        // contents indicators, or without (one subfield that continues the last)
-        auto frame = [](PadDecoder& pad, const std::vector<std::pair<uint8_t, Bytes>>& subs, bool with_ci) {
+        // one frame of variable X-PAD: subfields (application type, bytes) with
+        // contents indicators, or without: a field as long as the last one, all of
+        // it a continuation of its last subfield
+        size_t field = 0;
+        auto frame = [&field](PadDecoder& pad, const std::vector<std::pair<uint8_t, Bytes>>& subs, bool with_ci) {
             Bytes x, data;
+            if (!with_ci) {
+                check(subs.size() == 1 && subs[0].second.size() == field, "(the field is as long as the one before)");
+                feed_field(pad, 2, false, subs[0].second);
+                return;
+            }
             for (const auto& [app, b] : subs) {
                 int code = 0;
                 while (sizes[code] < b.size()) code++;
-                if (with_ci) x.push_back(static_cast<uint8_t>(code << 5 | app));
+                x.push_back(static_cast<uint8_t>(code << 5 | app));
                 Bytes f = b;
                 f.resize(sizes[code], 0);
                 data.insert(data.end(), f.begin(), f.end());
             }
-            if (with_ci && subs.size() < 4) x.push_back(0);   // end marker
+            if (subs.size() < 4) x.push_back(0);   // end marker
             x.insert(x.end(), data.begin(), data.end());
-            Bytes room(x.rbegin(), x.rend());
-            const uint8_t fpad[2] = {0x20, static_cast<uint8_t>(with_ci ? 0x02 : 0x00)};
-            pad.process(room.data(), room.size(), fpad);
+            field = x.size();
+            feed_field(pad, 2, true, x);
         };
         auto part = [](const Bytes& b, size_t from, size_t to) {
             return Bytes(b.begin() + static_cast<std::ptrdiff_t>(from), b.begin() + static_cast<std::ptrdiff_t>(to));
@@ -600,9 +843,9 @@ int main() {
         pad.setAppDataGroupCallback(8, [&](const uint8_t* d, size_t n) { got_spi.emplace_back(d, d + n); });
         pad.setMotDataGroupCallback([&](const uint8_t* d, size_t n) { got_mot.emplace_back(d, d + n); });
         frame(pad, {{1, length_of(spi)}, {8, part(spi, 0, 24)}}, true);
-        frame(pad, {{0, part(spi, 24, 48)}}, false);
+        frame(pad, {{0, part(spi, 24, 55)}}, false);
         frame(pad, {{1, length_of(mot)}, {12, part(mot, 0, 16)}}, true);
-        frame(pad, {{9, part(spi, 48, 60)}}, true);
+        frame(pad, {{9, part(spi, 55, 60)}}, true);
         frame(pad, {{13, part(mot, 16, 40)}}, true);
         check(got_spi.size() == 1 && got_spi[0] == spi, "X-PAD data groups of a user application on types 8 and 9");
         check(got_mot.size() == 1 && got_mot[0] == mot,
